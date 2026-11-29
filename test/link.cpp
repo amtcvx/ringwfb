@@ -32,7 +32,7 @@ constexpr uint32_t kMagic = 0x44564C4B;
 constexpr uint16_t kMaxPayload = 1400;
 
 #pragma pack(push, 1)
-struct Rtap { uint8_t ver=0, pad=0; uint16_t len=12; uint32_t pres=(1u<<19); uint8_t known=7, flags=0, mcs=0, pad2=0; };
+struct Rtap { uint8_t ver=0, pad=0; uint16_t len=12; uint32_t pres=(1u<<19); uint8_t known=0x07, flags=0, mcs=0, pad2=0; };
 struct Dot11 { uint16_t fc=0x0008, dur=0; uint8_t a1[6]={0xFF,0xFF,0xFF,0xFF,0xFF,0xFF}, a2[6]={2,1,2,3,4,5}, a3[6]={2,9,8,7,6,5}; uint16_t seq=0; };
 struct Pkt { uint32_t magic=kMagic; uint8_t id, type, target, fb_rssi, fb_loss; uint32_t seq; uint16_t len; uint8_t data[kMaxPayload]; };
 #pragma pack(pop)
@@ -69,7 +69,12 @@ void tune(size_t next) {
 
 void tx(Type t, uint8_t tgt = 0, const void* d = nullptr, uint16_t l = 0) {
     alignas(64) thread_local std::array<uint8_t, sizeof(Rtap) + sizeof(Dot11) + sizeof(Pkt)> buf;
-    Rtap r; Dot11 h; r.mcs = (t == DATA) ? g.mcs.load() : 0;
+    Rtap r; Dot11 h;
+    if (t == DATA) {
+        r.mcs = g.mcs.load();
+        if (r.mcs >= 2) r.flags |= 0x04; // Active Short GI (400ns) -> +11% de débit
+    }
+    r.mcs = (t == DATA) ? g.mcs.load() : 0;
     uint16_t pl = std::min<uint16_t>(l, kMaxPayload);
     Pkt p{kMagic, g.id, t, tgt, g.l_rssi, g.l_loss, (t == DATA) ? ++g.tx_seq : 0u, pl, {}};
     std::memcpy(buf.data(), &r, sizeof(r));
