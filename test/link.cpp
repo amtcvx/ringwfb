@@ -90,34 +90,49 @@ void tx(Type t, uint8_t tgt = 0, const void* d = nullptr, uint16_t l = 0) {
 
 void on_rx(const Packet& pkt) {
     if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX) return;
-    if (pkt.RxAtrib.crc_err || pkt.RxAtrib.icv_err) { g.rx_bad++; return; }
-
     size_t len = pkt.Data.size();
     if (pkt.RxAtrib.fcs_present && len >= 4) len -= 4;
-    constexpr size_t hdr_sz = sizeof(Pkt) - sizeof(Pkt::data);
 
-    size_t off = std::string::npos;
-    for (size_t i = 0; i + hdr_sz <= len && i <= 64; ++i) {
-        uint32_t m = 0; std::memcpy(&m, pkt.Data.data() + i, 4);
-        if (m == kMagic) { off = i; break; }
+    if (pkt.RxAtrib.crc_err || pkt.RxAtrib.icv_err) {
+        if (g.rx_bad < 3)
+            std::fprintf(stderr, "[BAD_CRC] crc=%u icv=%u len=%zu rssi0=%u rssi1=%u\n",
+                         pkt.RxAtrib.crc_err, pkt.RxAtrib.icv_err, len,
+                         pkt.RxAtrib.rssi[0], pkt.RxAtrib.rssi[1]);
+        g.rx_bad++;
+        return;
     }
-    if (off == std::string::npos) { g.rx_bad++; return; }
 
-    const auto* p = reinterpret_cast<const Pkt*>(pkt.Data.data() + off);
-    if (p->id == g.id) return;
+    constexpr size_t hdr_sz = sizeof(Pkt) - sizeof(Pkt::data);
+    for (size_t i = 0; i + hdr_sz <= len && i <= 64; ++i) {
+        uint32_t m = 0;
+        std::memcpy(&m, pkt.Data.data() + i, 4);
+        if (m == kMagic) {
+            const auto* p = reinterpret_cast<const Pkt*>(pkt.Data.data() + i);
+            if (p->id == g.id) return;
+            g.rx_ok++;
+            if (pkt.RxAtrib.physt) g.local_rssi = std::max(pkt.RxAtrib.rssi[0], pkt.RxAtrib.rssi[1]);
+            g.peer_rssi = p->fb_rssi;
+            g.peer_loss = p->fb_loss;
+            if (std::unique_lock<std::mutex> lk(g.io_mtx, std::try_to_lock); lk.owns_lock())
+                g.seen = steady_clock::now();
+            uint32_t prev = g.last_seq.exchange(p->seq);
+            if (prev && p->seq > prev + 1) g.gaps += (p->seq - prev - 1);
+            if (p->type == DATA && p->len > 0 && i + hdr_sz + p->len <= len)
+                sendto(g.udp_fd, p->data, p->len, MSG_DONTWAIT,
+                       reinterpret_cast<const sockaddr*>(&g.sink_addr), sizeof(g.sink_addr));
+            else if (p->type == REQ) g.req_ch = p->target;
+            else if (p->type == ACK) g.ack = true;
+            return;
+        }
+    }
 
-    g.rx_ok++;
-    if (pkt.RxAtrib.physt) g.local_rssi = std::max(pkt.RxAtrib.rssi[0], pkt.RxAtrib.rssi[1]);
-    g.peer_rssi = p->fb_rssi; g.peer_loss = p->fb_loss;
-    if (std::unique_lock<std::mutex> lk(g.io_mtx, std::try_to_lock); lk.owns_lock()) g.seen = steady_clock::now();
-
-    uint32_t prev = g.last_seq.exchange(p->seq);
-    if (prev && p->seq > prev + 1) g.gaps += (p->seq - prev - 1);
-
-    if (p->type == DATA && p->len > 0 && off + hdr_sz + p->len <= len)
-        sendto(g.udp_fd, p->data, p->len, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&g.sink_addr), sizeof(g.sink_addr));
-    else if (p->type == REQ) g.req_ch = p->target;
-    else if (p->type == ACK) g.ack = true;
+    if (g.rx_bad < 3) {
+        std::fprintf(stderr, "[NO_MAGIC] len=%zu :", len);
+        for (size_t j = 0; j < std::min<size_t>(len, 36); ++j)
+            std::fprintf(stderr, " %02x", pkt.Data[j]);
+        std::fprintf(stderr, "\n");
+    }
+    g.rx_bad++;
 }
 
 void migrate(size_t next, bool init) {
