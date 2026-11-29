@@ -70,10 +70,14 @@ size_t ch_idx(uint8_t c) {
 }
 
 void tune(size_t next) {
-    std::lock_guard<std::mutex> lk(g.io_mtx);
-    bool cross = kPlan[g.idx].is5g != kPlan[next].is5g;
-    g.idx = next;
-    g.radio->FastRetune(kPlan[next].n, true);
+    bool cross = false;
+    uint8_t ch_num = kPlan[next].n;
+    {
+        std::lock_guard<std::mutex> lk(g.io_mtx);
+        cross = kPlan[g.idx].is5g != kPlan[next].is5g;
+        g.idx = next;
+        g.radio->FastRetune(ch_num, true);
+    } // Relâcher le mutex AVANT d'attendre la stabilisation PLL !
     std::this_thread::sleep_for(milliseconds(cross ? 550 : 50));
 }
 
@@ -239,10 +243,14 @@ int main(int argc, char** argv) {
     g.radio = drv.CreateRadio(h, ctx);
     if (!g.radio) return 1;
 
+    std::fprintf(stderr, "[1] InitWrite ch 149...\n");
     g.radio->InitWrite(SelectedChannel{149, 0, CHANNEL_WIDTH_20});
-    std::thread rx_thr([&]() { g.radio->StartRxLoop(on_rx); });
 
+    std::fprintf(stderr, "[2] Prime 2.4G (ch 6) & 5G (ch 149)...\n");
     tune(ch_idx(6)); tune(ch_idx(149));
+
+    std::fprintf(stderr, "[3] Starting RX & CTRL threads...\n");
+    std::thread rx_thr([&]() { g.radio->StartRxLoop(on_rx); });
     std::thread ctrl_thr(ctrl_thread);
 
     uint8_t udp_buf[kMaxPayload];
