@@ -5,6 +5,8 @@ g++ -O3 -std=c++20 link.cpp ../devourer/build/libdevourer.a -I../devourer/src -I
 ./link slave  5600 5601
 
 */
+// g++ -O3 -std=c++20 link.cpp ../devourer/build/libdevourer.a -I../devourer/src -I../devourer/hal $(pkg-config --cflags --libs libusb-1.0) -lpthread -o link
+// g++ -O3 -std=c++20 link.cpp ../devourer/build/libdevourer.a -I../devourer/src -I../devourer/hal $(pkg-config --cflags --libs libusb-1.0) -lpthread -o link
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -72,9 +74,8 @@ void tx(Type t, uint8_t tgt = 0, const void* d = nullptr, uint16_t l = 0) {
     Rtap r; Dot11 h;
     if (t == DATA) {
         r.mcs = g.mcs.load();
-        if (r.mcs >= 2) r.flags |= 0x04; // Active Short GI (400ns) -> +11% de débit
+        if (r.mcs >= 2) r.flags |= 0x04; // Short Guard Interval (400ns)
     }
-    r.mcs = (t == DATA) ? g.mcs.load() : 0;
     uint16_t pl = std::min<uint16_t>(l, kMaxPayload);
     Pkt p{kMagic, g.id, t, tgt, g.l_rssi, g.l_loss, (t == DATA) ? ++g.tx_seq : 0u, pl, {}};
     std::memcpy(buf.data(), &r, sizeof(r));
@@ -164,9 +165,10 @@ void ctrl_thread() {
         g.l_loss = (dok + dgap) ? static_cast<uint8_t>((dgap * 100) / (dok + dgap)) : 0;
 
         uint8_t m = g.mcs, pr = g.p_rssi, pl = g.p_loss;
-        g.mcs = (pl > 10 || pr < 25) ? 0 : (pl > 3 || pr < 35) ? (m ? m - 1 : 0) : (pl == 0 && pr > 55 && m < 5) ? m + 1 : m;
+        g.mcs = (pl > 10 || pr < 25) ? 0 : (pl > 3 || pr < 35) ? (m ? m - 1 : 0) : (pl == 0 && pr > 55 && m < 3) ? m + 1 : m;
 
-        if (now - g.switched > 4000 && ((dgap > 5 && dgap > dok) || (dbad > 80 && g.l_rssi < 25)))
+        bool bad_link = (dgap >= 3 && (dgap * 4 > dok + dgap)) || (dbad > 50 && g.l_rssi < 25);
+        if (now - g.switched > 1500 && bad_link)
             migrate((g.idx + 1) % kPlan.size(), true);
     }
 }
@@ -212,4 +214,3 @@ int main(int argc, char** argv) {
     g.radio->StopRxLoop(); rx_thr.join(); ctrl_thr.join(); g.radio.reset();
     close(g.udp_fd); libusb_release_interface(h, 0); libusb_close(h); libusb_exit(ctx);
 }
-
