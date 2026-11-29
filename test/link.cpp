@@ -39,7 +39,7 @@ struct Rtap {
     uint8_t known=7, flags=0, mcs=0, pad2=0; // HT 20 MHz, Long GI (mcs = 0..7)
 };
 struct Dot11 {
-    uint16_t fc=0x0008, dur=0;
+    uint16_t fc=0x0208, dur=0;
     uint8_t a1[6]={0xFF,0xFF,0xFF,0xFF,0xFF,0xFF}, a2[6]={2,1,2,3,4,5}, a3[6]={2,9,8,7,6,5};
     uint16_t seq=0;
 };
@@ -105,11 +105,18 @@ void on_rx(const Packet& pkt) {
 
     size_t len = pkt.Data.size();
     if (pkt.RxAtrib.fcs_present && len >= 4) len -= 4;
-    constexpr size_t min_len = sizeof(Dot11) + sizeof(Pkt) - sizeof(Pkt::data);
-    if (len < min_len) { g.rx_bad++; return; }
+    constexpr size_t hdr_sz = sizeof(Pkt) - sizeof(Pkt::data);
 
-    const auto* p = reinterpret_cast<const Pkt*>(pkt.Data.data() + sizeof(Dot11));
-    if (p->magic != 0x44564C4B) { g.rx_bad++; return; }
+    // Recherche du magic 0x44564C4B dans la trame (gère 24o, 26o QoS, etc.)
+    size_t off = std::string::npos;
+    for (size_t i = 0; i + hdr_sz <= len && i <= 64; ++i) {
+        uint32_t m;
+        std::memcpy(&m, pkt.Data.data() + i, 4);
+        if (m == 0x44564C4B) { off = i; break; }
+    }
+    if (off == std::string::npos) { g.rx_bad++; return; }
+
+    const auto* p = reinterpret_cast<const Pkt*>(pkt.Data.data() + off);
     if (p->id == g.id) return;
 
     g.rx_ok++;
@@ -122,7 +129,7 @@ void on_rx(const Packet& pkt) {
     uint32_t prev = g.last_seq.exchange(p->seq);
     if (prev && p->seq > prev + 1) g.gaps += (p->seq - prev - 1);
 
-    if (p->type == DATA && p->len > 0 && len >= min_len + p->len) {
+    if (p->type == DATA && p->len > 0 && off + hdr_sz + p->len <= len) {
         sendto(g.udp_fd, p->data, p->len, MSG_DONTWAIT,
                reinterpret_cast<const sockaddr*>(&g.sink_addr), sizeof(g.sink_addr));
     } else if (p->type == REQ) {
