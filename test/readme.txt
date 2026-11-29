@@ -12,7 +12,7 @@ gst-launch-1.0 v4l2src device=/dev/video0 ! \
 
 
 
-gst-launch-1.0 udpsrc uri=udp://127.0.0.1:5001 \
+gst-launch-1.0 udpsrc uri=udp://127.0.0.1:5601 \
     caps=\"application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96\" ! \
   rtpjitterbuffer latency=50 ! \
   rtph265depay ! h265parse ! avdec_h265 ! \
