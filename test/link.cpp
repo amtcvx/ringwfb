@@ -61,7 +61,7 @@ struct Ctx {
     std::atomic<uint8_t> req_ch{0}, data_mcs{2}, local_rssi{50}, local_loss{0}, peer_rssi{50}, peer_loss{0};
     std::atomic<uint32_t> tx_seq{0}, last_seq{0};
     std::atomic<uint64_t> rx_ok{0}, rx_bad{0}, gaps{0};
-    steady_clock::time_point seen = steady_clock::now(), switched = steady_clock::now() - seconds(10);
+    steady_clock::time_point seen = steady_clock::now() + seconds(5), switched = steady_clock::now() - seconds(10);
 } g;
 
 size_t ch_idx(uint8_t c) {
@@ -158,16 +158,23 @@ void migrate(size_t next, bool init) {
 void recover() {
     g.busy = true;
     g.data_mcs = 0;
-    const size_t anchors[] = {0, 5, 9, 10};
+    const size_t anchors[] = {0, 5, 9, 10}; // Ch 149, 36 (5G) + Ch 6, 1 (2.4G)
     for (size_t s = 0; g.run; ++s) {
         size_t idx = anchors[s % 4];
         tune(idx);
+        std::fprintf(stderr, "[RECOVER] role=%s ch=%u rx_ok=%lu rx_bad=%lu\n",
+                     g.id == 1 ? "master" : "slave", kPlan[idx].n, g.rx_ok.load(), g.rx_bad.load());
         uint64_t base = g.rx_ok;
-        auto end = steady_clock::now() + milliseconds(g.id == 1 ? 800 : 3500);
+        auto end = steady_clock::now() + milliseconds(g.id == 1 ? 600 : 3000);
         while (steady_clock::now() < end && g.run) {
             tx(SYNC, kPlan[idx].n);
-            if (g.rx_ok > base) { g.switched = steady_clock::now(); g.busy = false; return; }
-            std::this_thread::sleep_for(milliseconds(15));
+            if (g.rx_ok > base) {
+                g.seen = steady_clock::now();
+                g.switched = steady_clock::now();
+                g.busy = false;
+                return;
+            }
+            std::this_thread::sleep_for(milliseconds(20));
         }
     }
 }
