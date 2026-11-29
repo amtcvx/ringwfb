@@ -74,7 +74,7 @@ void tune(size_t next) {
     bool cross = kPlan[g.idx].is5g != kPlan[next].is5g;
     g.idx = next;
     g.radio->FastRetune(kPlan[next].n, true);
-    std::this_thread::sleep_for(milliseconds(cross ? 300 : 2));
+    std::this_thread::sleep_for(milliseconds(cross ? 550 : 50));
 }
 
 void tx(Type t, uint8_t tgt = 0, const void* d = nullptr, uint16_t l = 0) {
@@ -159,7 +159,7 @@ void recover() {
         size_t idx = anchors[s % 4];
         tune(idx);
         uint64_t base = g.rx_ok;
-        auto end = steady_clock::now() + milliseconds(g.id == 1 ? 400 : 1700);
+        auto end = steady_clock::now() + milliseconds(g.id == 1 ? 800 : 3500);
         while (steady_clock::now() < end && g.run) {
             tx(SYNC, kPlan[idx].n);
             if (g.rx_ok > base) { g.switched = steady_clock::now(); g.busy = false; return; }
@@ -170,33 +170,33 @@ void recover() {
 
 void ctrl_thread() {
     uint64_t p_ok = 0, p_bad = 0, p_gap = 0;
+    int tick = 0;
     while (g.run) {
         std::this_thread::sleep_for(milliseconds(100));
         if (uint8_t r = g.req_ch.exchange(0); r && r != kPlan[g.idx].n) { migrate(ch_idx(r), false); continue; }
         tx(HB);
-        if (duration_cast<milliseconds>(steady_clock::now() - g.seen).count() > 600) { recover(); continue; }
+
+        if (++tick % 10 == 0) {
+            std::fprintf(stderr, "[LINK] ch=%u rx_ok=%lu rx_bad=%lu gaps=%lu rssi=%u mcs=%u\n",
+                         kPlan[g.idx].n, g.rx_ok.load(), g.rx_bad.load(), g.gaps.load(),
+                         g.local_rssi.load(), g.data_mcs.load());
+        }
+
+        if (duration_cast<milliseconds>(steady_clock::now() - g.seen).count() > 2500) { recover(); continue; }
 
         uint64_t dok = g.rx_ok - p_ok, dbad = g.rx_bad - p_bad, dgap = g.gaps - p_gap;
         p_ok = g.rx_ok; p_bad = g.rx_bad; p_gap = g.gaps;
 
         uint64_t tot = dok + dgap;
-        uint8_t loss_pct = tot ? static_cast<uint8_t>((dgap * 100) / tot) : 0;
-        g.local_loss = loss_pct;
+        g.local_loss = tot ? static_cast<uint8_t>((dgap * 100) / tot) : 0;
 
-        // Adaptive TX MCS control (based on how well peer receives our frames)
-        uint8_t mcs = g.data_mcs.load();
-        uint8_t prssi = g.peer_rssi.load(), ploss = g.peer_loss.load();
-        if (ploss > 10 || prssi < 25) {
-            mcs = 0; // Immediate fallback to MCS 0 on loss/weak signal
-        } else if (ploss > 3 || prssi < 35) {
-            if (mcs > 0) mcs--;
-        } else if (ploss == 0 && prssi > 55 && mcs < 5) {
-            mcs++; // Step up gradually (max MCS 5 = 52 Mbps) when link is clean
-        }
+        uint8_t mcs = g.data_mcs.load(), prssi = g.peer_rssi.load(), ploss = g.peer_loss.load();
+        if (ploss > 10 || prssi < 25) mcs = 0;
+        else if (ploss > 3 || prssi < 35) { if (mcs > 0) mcs--; }
+        else if (ploss == 0 && prssi > 55 && mcs < 5) mcs++;
         g.data_mcs = mcs;
 
-        // Channel migration trigger when interference persists even at low MCS
-        if (duration_cast<milliseconds>(steady_clock::now() - g.switched).count() > 2500 &&
+        if (duration_cast<milliseconds>(steady_clock::now() - g.switched).count() > 4000 &&
             ((dgap > 5 && dgap > dok) || (dbad > 80 && g.local_rssi < 25))) {
             migrate((g.idx + 1) % kPlan.size(), true);
         }
@@ -234,7 +234,7 @@ int main(int argc, char** argv) {
     if (!h) return 1;
 
     auto logger = std::make_shared<Logger>();
-    logger->set_level(Logger::Level::Warn);
+    logger->set_level(Logger::Level::Info);
     WiFiDriver drv(logger);
     g.radio = drv.CreateRadio(h, ctx);
     if (!g.radio) return 1;
