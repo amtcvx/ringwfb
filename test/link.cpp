@@ -176,6 +176,11 @@ void ctrl_thread() {
     uint64_t p_ok = 0, p_bad = 0, p_gap = 0;
     int tick = 0;
     while (g.run) {
+        if (++tick % 10 == 1) {
+            std::fprintf(stderr, "[LINK] tick=%d ch=%u rx_ok=%lu rx_bad=%lu gaps=%lu rssi=%u mcs=%u\n",
+                         tick, kPlan[g.idx].n, g.rx_ok.load(), g.rx_bad.load(), g.gaps.load(),
+                         g.local_rssi.load(), g.data_mcs.load());
+        }
         std::this_thread::sleep_for(milliseconds(100));
         if (uint8_t r = g.req_ch.exchange(0); r && r != kPlan[g.idx].n) { migrate(ch_idx(r), false); continue; }
         tx(HB);
