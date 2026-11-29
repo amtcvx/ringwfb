@@ -37,7 +37,7 @@ constexpr uint32_t kMagic = 0x44564C4B;
 constexpr uint16_t kMaxPayload = 1400;
 
 #pragma pack(push, 1)
-struct Rtap { uint8_t ver=0, pad=0; uint16_t len=13; uint32_t pres=(1u<<19); uint8_t known=7, flags=0, mcs=0, pad2=0; };
+struct Rtap { uint8_t ver=0, pad=0; uint16_t len=12; uint32_t pres=(1u<<19); uint8_t known=7, flags=0, mcs=0, pad2=0; };
 struct Dot11 { uint16_t fc=0x0008, dur=0; uint8_t a1[6]={0xFF,0xFF,0xFF,0xFF,0xFF,0xFF}, a2[6]={2,1,2,3,4,5}, a3[6]={2,9,8,7,6,5}; uint16_t seq=0; };
 struct Pkt { uint32_t magic=kMagic; uint8_t id, type, ch, target, fb_rssi, fb_loss; uint32_t seq; uint16_t len; uint8_t data[kMaxPayload]; };
 #pragma pack(pop)
