@@ -1,3 +1,29 @@
+
+
+
+
+
+
+
+
+/*****************************************************************************/
+
+link.cpp
+jammer.cpp
+
+/*****************************************************************************/
+master
+sudo socat TUN:10.0.0.1/24,tun-name=tun0,iff-no-pi,up UDP4-DATAGRAM:127.0.0.1:5602,bind=127.0.0.1:5603
+
+slave
+sudo socat TUN:10.0.0.2/24,tun-name=tun0,iff-no-pi,up UDP4-DATAGRAM:127.0.0.1:5602,bind=127.0.0.1:5603
+
+sudo ip link set dev tun0 mtu 1350
+ping -i 0.05 10.0.0.2
+ssh ppr@10.0.0.2
+
+
+/*****************************************************************************/
 gst-launch-1.0 -v videotestsrc is-live=true pattern=ball ! \
   video/x-raw,width=640,height=480,framerate=30/1 ! \
 
