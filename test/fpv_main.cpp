@@ -87,26 +87,41 @@ void run_master_loop(RadioContext& ctx) {
     uint8_t buf[2048];
     uint16_t seq = 0;
     size_t probe_idx = 0;
-    auto last_probe = steady_clock::now();
-    auto last_hop   = steady_clock::now();
+
+    uint64_t udp_rx_count = 0;
+    uint64_t radio_tx_count = 0;
+
+    auto last_probe  = steady_clock::now();
+    auto last_hop    = steady_clock::now();
+    auto last_beacon = steady_clock::now();
+    auto last_stat   = steady_clock::now();
+
+    std::cout << "[MAITRE] En attente du flux UDP GStreamer sur le port " << UDP_PORT
+              << " (Canal actif: " << (int)ctx.active_ch.load() << ")...\n";
 
     while (ctx.running) {
+        auto now = steady_clock::now();
         ssize_t len = recv(ctx.udp_sock, buf, sizeof(buf), 0);
+
         if (len > 0) {
+            udp_rx_count++;
             ctx.send_frame(PKT_VIDEO, ++seq, ctx.active_ch, 0, 0, 0, buf, len);
+            radio_tx_count++;
 
-            // Détection fin d'image RTP (bit Marker) -> Sonde flash 15 ms
+            // Détection fin d'image RTP (bit Marker) -> Sonde flash 15 ms (intra-bande)
             bool end_of_frame = (len >= 2 && (buf[1] & 0x80));
-            auto now = steady_clock::now();
-
             if (end_of_frame && duration_cast<seconds>(now - last_probe).count() >= 3) {
                 uint8_t cand_ch = ctx.channels[probe_idx++ % ctx.channels.size()].ch;
                 if (cand_ch != ctx.active_ch) {
                     uint8_t prev = ctx.active_ch;
+                    bool same_band = ((prev < 36 && cand_ch < 36) || (prev >= 36 && cand_ch >= 36));
+                    int probe_ms = same_band ? 15 : 170; // 170 ms si bascule 2.4G <-> 5G
+
                     ctx.send_frame(PKT_PROBE, seq, cand_ch, 0, 0, 0, nullptr, 0);
                     ctx.set_channel(cand_ch);
-                    std::this_thread::sleep_for(milliseconds(15));
+                    std::this_thread::sleep_for(milliseconds(probe_ms));
                     ctx.set_channel(prev);
+                    radio_tx_count++;
                 }
                 last_probe = now;
             }
@@ -120,18 +135,36 @@ void run_master_loop(RadioContext& ctx) {
 
                 if (best_it != ctx.channels.end() && best_it->ch != ctx.active_ch) {
                     uint8_t target = best_it->ch;
-                    std::cout << "[MAITRE] Bascule vers canal " << (int)target
+                    std::cout << "[MAITRE] >>> BASCULE vers canal " << (int)target
                               << " (Score=" << best_it->score << ")\n";
                     for (int i = 0; i < 4; ++i) {
                         ctx.send_frame(PKT_HOP, seq, target, 0, 0, 0, nullptr, 0);
                         std::this_thread::sleep_for(milliseconds(5));
+                        radio_tx_count++;
                     }
                     ctx.set_channel(target);
                     last_hop = now;
                 }
             }
         } else {
+            // Balise de présence toutes les 200 ms (permet de tester la radio même sans vidéo)
+            if (duration_cast<milliseconds>(now - last_beacon).count() >= 200) {
+                ctx.send_frame(PKT_HOP, seq, ctx.active_ch, 0, 0, 0, nullptr, 0);
+                radio_tx_count++;
+                last_beacon = now;
+            }
             std::this_thread::sleep_for(microseconds(200));
+        }
+
+        // Affichage des compteurs toutes les 1 seconde
+        if (duration_cast<seconds>(now - last_stat).count() >= 1) {
+            std::cout << "[MAITRE STAT] CH=" << (int)ctx.active_ch.load()
+                      << " | UDP_IN=" << udp_rx_count
+                      << " | RADIO_TX=" << radio_tx_count
+                      << " | RSSI=" << (int)ctx.last_rssi.load() << " dBm"
+                      << " | SNR=" << (int)ctx.last_snr.load() << " dB"
+                      << " | LOSS=" << (int)ctx.last_loss.load() << "%\n";
+            last_stat = now;
         }
     }
 }
@@ -154,7 +187,7 @@ void run_slave_loop(RadioContext& ctx) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cerr << "Usage: " << argv[0] << " <master|slave>\n";
+        std::cerr << "Usage: " << argv << " <master|slave>" << std::endl;
         return 1;
     }
     bool is_master = (std::strcmp(argv[1], "master") == 0);
@@ -167,19 +200,24 @@ int main(int argc, char** argv) {
 
     if (is_master) {
         local_addr.sin_port = htons(UDP_PORT);
-        bind(ctx.udp_sock, reinterpret_cast<sockaddr*>(&local_addr), sizeof(local_addr));
+        if (bind(ctx.udp_sock, reinterpret_cast<sockaddr*>(&local_addr), sizeof(local_addr)) < 0) {
+            perror("[ERREUR] bind UDP 5600");
+            return 1;
+        }
         fcntl(ctx.udp_sock, F_SETFL, O_NONBLOCK);
+        std::cout << "[OK] Socket UDP 5600 ecoute en mode Master" << std::endl;
     } else {
         ctx.ground_addr.sin_family = AF_INET;
         ctx.ground_addr.sin_addr.s_addr = inet_addr("127.0.0.1");
         ctx.ground_addr.sin_port = htons(UDP_PORT);
+        std::cout << "[OK] Socket UDP 5600 prete pour envoi vers GStreamer (Slave)" << std::endl;
     }
 
     libusb_context* usb_ctx = nullptr;
     libusb_init(&usb_ctx);
     libusb_device_handle* handle = libusb_open_device_with_vid_pid(usb_ctx, USB_VID, USB_PID);
     if (!handle) {
-        std::cerr << "Erreur: Carte 0b05:17d2 introuvable.\n";
+        std::cerr << "[ERREUR] Carte 0b05:17d2 introuvable." << std::endl;
         return 1;
     }
     libusb_set_auto_detach_kernel_driver(handle, 1);
@@ -187,17 +225,28 @@ int main(int argc, char** argv) {
 
     auto logger = std::make_shared<Logger>();
     WiFiDriver driver(logger);
-
     ctx.radio = driver.CreateRadio(handle);
 
     SelectedChannel init_ch{149, 0, CHANNEL_WIDTH_20};
-    ctx.radio->InitWrite(init_ch);
-    ctx.radio->StartRxLoop([&ctx, is_master](const Packet& p) {
-        handle_rx_packet(ctx, p, is_master);
+
+    // Init() démarre le mode moniteur RX + autorise send_packet() en TX dans un thread dédié
+    std::thread rx_thread([&ctx, is_master, init_ch]() {
+        ctx.radio->Init([&ctx, is_master](const Packet& p) {
+            handle_rx_packet(ctx, p, is_master);
+        }, init_ch);
     });
 
-    if (is_master) run_master_loop(ctx);
-    else           run_slave_loop(ctx);
+    // Attente de fin d'initialisation matérielle (~950 ms)
+    std::this_thread::sleep_for(milliseconds(1100));
+
+    if (is_master) {
+        run_master_loop(ctx);
+    } else {
+        run_slave_loop(ctx);
+    }
+
+    ctx.radio->StopRxLoop();
+    if (rx_thread.joinable()) rx_thread.join();
 
     return 0;
 }
