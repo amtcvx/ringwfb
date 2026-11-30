@@ -103,20 +103,20 @@ void run_master_loop(RadioContext& ctx) {
 
             // Détection fin d'image RTP (bit Marker) -> fenêtre libre pour sonde
             bool end_of_frame = (len >= 2 && (buf[1] & 0x80));
-            if (end_of_frame && duration_cast<seconds>(now - last_probe).count() >= 4) {
-                uint8_t cand_ch = ctx.channels[probe_idx++ % ctx.channels.size()].ch;
-                if (cand_ch != ctx.active_ch) {
-                    uint8_t prev = ctx.active_ch;
-                    bool same_band = ((prev < 36 && cand_ch < 36) || (prev >= 36 && cand_ch >= 36));
-                    int probe_ms = same_band ? 15 : 320;
-
-                    ctx.send_frame(PKT_PROBE, seq, cand_ch, 0, 0, 0, nullptr, 0);
-                    ctx.set_channel(cand_ch);
-                    std::this_thread::sleep_for(milliseconds(probe_ms));
-                    ctx.set_channel(prev);
-                    radio_tx_count++;
-                }
-                last_probe = now;
+            // Sonde UNIQUEMENT si la qualité commence à baisser (RSSI < -76 ou SNR < 14) et uniquement en 5 GHz
+            bool link_degrading = (ctx.last_rssi < -76 || ctx.last_snr < 14);
+            if (end_of_frame && link_degrading && duration_cast<seconds>(now - last_probe).count() >= 4) {
+              // On ne sonde que les canaux 5 GHz (index 3 à 7) via FastRetune (1 ms)
+              uint8_t cand_ch = ctx.channels[3 + (probe_idx++ % 5)].ch;
+              if (cand_ch != ctx.active_ch) {
+                uint8_t prev = ctx.active_ch;
+                ctx.send_frame(PKT_PROBE, seq, cand_ch, 0, 0, 0, nullptr, 0);
+                ctx.set_channel(cand_ch);
+                std::this_thread::sleep_for(milliseconds(8));
+                ctx.set_channel(prev);
+                radio_tx_count++;
+              }
+              last_probe = now;
             }
 
             // Basculement automatique si RSSI / SNR / Pertes dégradés
