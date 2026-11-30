@@ -14,7 +14,7 @@ void handle_rx_packet(RadioContext& ctx, const Packet& pkt, bool is_master) {
 
     ctx.last_rx_time = steady_clock::now();
 
-    // L'ASUS USB-AC56 (0b05:17d2) est MIMO 2x2 : on prend la meilleure des 2 antennes [0] et [1]
+    // Lecture RSSI / SNR sur les 2 antennes (MIMO 2x2 de l'ASUS 0b05:17d2)
     uint8_t raw_rssi = std::max(pkt.RxAtrib.rssi[0], pkt.RxAtrib.rssi[1]);
     int8_t  hw_rssi  = (raw_rssi > 100) ? static_cast<int8_t>(raw_rssi)
                                         : static_cast<int8_t>(raw_rssi) - 100;
@@ -41,29 +41,22 @@ void handle_rx_packet(RadioContext& ctx, const Packet& pkt, bool is_master) {
                 rx_cnt = lost_cnt = 0;
             }
 
-            // Réinjection immédiate du flux RTP vers GStreamer (UDP 5600)
+            // Envoi immédiat du paquet RTP vers GStreamer (UDP 5600)
             const uint8_t* rtp_ptr = pkt.Data.data() + min_len;
             size_t rtp_len = pkt.Data.size() - min_len;
             sendto(ctx.udp_sock, rtp_ptr, rtp_len, 0,
                    reinterpret_cast<sockaddr*>(&ctx.ground_addr), sizeof(ctx.ground_addr));
         }
         else if (fhdr->type == PKT_PROBE) {
-            uint8_t prev_ch  = ctx.active_ch.load();
-            uint8_t probe_ch = fhdr->channel;
-            ctx.set_channel(probe_ch);
-            std::this_thread::sleep_for(milliseconds(15));
-            ctx.set_channel(prev_ch);
-
-            ctx.send_frame(PKT_TELEMETRY, 0, probe_ch, hw_rssi, hw_snr, ctx.last_loss, nullptr, 0);
+            ctx.pending_probe_ch.store(fhdr->channel);
         }
         else if (fhdr->type == PKT_HOP) {
             if (fhdr->channel != ctx.active_ch.load()) {
-                std::cout << "[ESCLAVE] Bascule vers canal " << (int)fhdr->channel << "\n";
-                ctx.set_channel(fhdr->channel);
+                ctx.pending_ch.store(fhdr->channel);
             }
         }
     } else {
-        // --- RECEPTION MAITRE (RETOUR TELEMETRIE) ---
+        // --- RECEPTION MAITRE (RETOUR TELEMETRIE ESCLAVE) ---
         if (fhdr->type == PKT_TELEMETRY) {
             uint8_t ch = fhdr->channel;
             for (auto& c : ctx.channels) {
@@ -88,7 +81,7 @@ void run_master_loop(RadioContext& ctx) {
     uint16_t seq = 0;
     size_t probe_idx = 0;
 
-    uint64_t udp_rx_count = 0;
+    uint64_t udp_rx_count   = 0;
     uint64_t radio_tx_count = 0;
 
     auto last_probe  = steady_clock::now();
@@ -97,7 +90,7 @@ void run_master_loop(RadioContext& ctx) {
     auto last_stat   = steady_clock::now();
 
     std::cout << "[MAITRE] En attente du flux UDP GStreamer sur le port " << UDP_PORT
-              << " (Canal actif: " << (int)ctx.active_ch.load() << ")...\n";
+              << " (Canal actif: " << (int)ctx.active_ch.load() << ")..." << std::endl;
 
     while (ctx.running) {
         auto now = steady_clock::now();
@@ -108,14 +101,14 @@ void run_master_loop(RadioContext& ctx) {
             ctx.send_frame(PKT_VIDEO, ++seq, ctx.active_ch, 0, 0, 0, buf, len);
             radio_tx_count++;
 
-            // Détection fin d'image RTP (bit Marker) -> Sonde flash 15 ms (intra-bande)
+            // Détection fin d'image RTP (bit Marker) -> fenêtre libre pour sonde
             bool end_of_frame = (len >= 2 && (buf[1] & 0x80));
-            if (end_of_frame && duration_cast<seconds>(now - last_probe).count() >= 3) {
+            if (end_of_frame && duration_cast<seconds>(now - last_probe).count() >= 4) {
                 uint8_t cand_ch = ctx.channels[probe_idx++ % ctx.channels.size()].ch;
                 if (cand_ch != ctx.active_ch) {
                     uint8_t prev = ctx.active_ch;
                     bool same_band = ((prev < 36 && cand_ch < 36) || (prev >= 36 && cand_ch >= 36));
-                    int probe_ms = same_band ? 15 : 170; // 170 ms si bascule 2.4G <-> 5G
+                    int probe_ms = same_band ? 15 : 320;
 
                     ctx.send_frame(PKT_PROBE, seq, cand_ch, 0, 0, 0, nullptr, 0);
                     ctx.set_channel(cand_ch);
@@ -126,8 +119,8 @@ void run_master_loop(RadioContext& ctx) {
                 last_probe = now;
             }
 
-            // Basculement si RSSI/SNR dégradés
-            if (duration_cast<seconds>(now - last_hop).count() >= 3 &&
+            // Basculement automatique si RSSI / SNR / Pertes dégradés
+            if (duration_cast<seconds>(now - last_hop).count() >= 4 &&
                 (ctx.last_rssi < -82 || ctx.last_snr < 10 || ctx.last_loss > 15)) {
 
                 auto best_it = std::max_element(ctx.channels.begin(), ctx.channels.end(),
@@ -135,8 +128,8 @@ void run_master_loop(RadioContext& ctx) {
 
                 if (best_it != ctx.channels.end() && best_it->ch != ctx.active_ch) {
                     uint8_t target = best_it->ch;
-                    std::cout << "[MAITRE] >>> BASCULE vers canal " << (int)target
-                              << " (Score=" << best_it->score << ")\n";
+                    std::cout << "[MAITRE] >>> BASCULE vers meilleur canal: " << (int)target
+                              << " (Score=" << best_it->score << ")" << std::endl;
                     for (int i = 0; i < 4; ++i) {
                         ctx.send_frame(PKT_HOP, seq, target, 0, 0, 0, nullptr, 0);
                         std::this_thread::sleep_for(milliseconds(5));
@@ -147,7 +140,7 @@ void run_master_loop(RadioContext& ctx) {
                 }
             }
         } else {
-            // Balise de présence toutes les 200 ms (permet de tester la radio même sans vidéo)
+            // Balise de présence toutes les 200 ms même sans flux GStreamer
             if (duration_cast<milliseconds>(now - last_beacon).count() >= 200) {
                 ctx.send_frame(PKT_HOP, seq, ctx.active_ch, 0, 0, 0, nullptr, 0);
                 radio_tx_count++;
@@ -156,38 +149,75 @@ void run_master_loop(RadioContext& ctx) {
             std::this_thread::sleep_for(microseconds(200));
         }
 
-        // Affichage des compteurs toutes les 1 seconde
         if (duration_cast<seconds>(now - last_stat).count() >= 1) {
             std::cout << "[MAITRE STAT] CH=" << (int)ctx.active_ch.load()
                       << " | UDP_IN=" << udp_rx_count
                       << " | RADIO_TX=" << radio_tx_count
                       << " | RSSI=" << (int)ctx.last_rssi.load() << " dBm"
                       << " | SNR=" << (int)ctx.last_snr.load() << " dB"
-                      << " | LOSS=" << (int)ctx.last_loss.load() << "%\n";
+                      << " | LOSS=" << (int)ctx.last_loss.load() << "%" << std::endl;
             last_stat = now;
         }
     }
 }
-
 void run_slave_loop(RadioContext& ctx) {
     size_t scan_idx = 0;
+    auto last_telem = steady_clock::now();
+    auto last_stat  = steady_clock::now();
+
+    std::cout << "[ESCLAVE] En ecoute radio (Canal initial: " << (int)ctx.active_ch.load() << ")..." << std::endl;
+
     while (ctx.running) {
-        std::this_thread::sleep_for(milliseconds(50));
         auto now = steady_clock::now();
 
-        if (duration_cast<milliseconds>(now - ctx.last_rx_time).count() > 350) {
-            uint8_t next_ch = ctx.channels[scan_idx++ % ctx.channels.size()].ch;
-            ctx.set_channel(next_ch);
-        } else {
-            ctx.send_frame(PKT_TELEMETRY, 0, ctx.active_ch,
-                           ctx.last_rssi, ctx.last_snr, ctx.last_loss, nullptr, 0);
+        // 1. Exécution sécurisée d'un ordre de basculement (PKT_HOP)
+        uint8_t req_ch = ctx.pending_ch.exchange(0);
+        if (req_ch != 0 && req_ch != ctx.active_ch.load()) {
+            std::cout << "[ESCLAVE] >>> BASCULE synchronisee vers canal " << (int)req_ch << std::endl;
+            ctx.set_channel(req_ch);
         }
+
+        // 2. Exécution sécurisée d'une sonde (PKT_PROBE)
+        uint8_t probe_ch = ctx.pending_probe_ch.exchange(0);
+        if (probe_ch != 0 && probe_ch != ctx.active_ch.load()) {
+            uint8_t prev = ctx.active_ch.load();
+            bool same_band = ((prev < 36 && probe_ch < 36) || (prev >= 36 && probe_ch >= 36));
+            int probe_ms = same_band ? 15 : 320;
+
+            ctx.set_channel(probe_ch);
+            std::this_thread::sleep_for(milliseconds(probe_ms));
+            ctx.set_channel(prev);
+            ctx.send_frame(PKT_TELEMETRY, 0, probe_ch, ctx.last_rssi, ctx.last_snr, ctx.last_loss, nullptr, 0);
+        }
+
+        // 3. Télémétrie toutes les 50 ms ou Scan de recherche si perte de signal > 500 ms
+        if (duration_cast<milliseconds>(now - last_telem).count() >= 50) {
+            if (duration_cast<milliseconds>(now - ctx.last_rx_time).count() > 500) {
+                uint8_t next_ch = ctx.channels[scan_idx++ % ctx.channels.size()].ch;
+                ctx.set_channel(next_ch);
+                std::this_thread::sleep_for(milliseconds(120));
+            } else {
+                ctx.send_frame(PKT_TELEMETRY, 0, ctx.active_ch,
+                               ctx.last_rssi, ctx.last_snr, ctx.last_loss, nullptr, 0);
+            }
+            last_telem = now;
+        }
+
+        if (duration_cast<seconds>(now - last_stat).count() >= 1) {
+            std::cout << "[ESCLAVE STAT] CH=" << (int)ctx.active_ch.load()
+                      << " | RSSI=" << (int)ctx.last_rssi.load() << " dBm"
+                      << " | SNR=" << (int)ctx.last_snr.load() << " dB"
+                      << " | LOSS=" << (int)ctx.last_loss.load() << "%" << std::endl;
+            last_stat = now;
+        }
+
+        std::this_thread::sleep_for(milliseconds(5));
     }
 }
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cerr << "Usage: " << argv << " <master|slave>" << std::endl;
+        std::cerr << "Usage: " << argv[0] << " <master|slave>" << std::endl;
         return 1;
     }
     bool is_master = (std::strcmp(argv[1], "master") == 0);
@@ -229,14 +259,12 @@ int main(int argc, char** argv) {
 
     SelectedChannel init_ch{149, 0, CHANNEL_WIDTH_20};
 
-    // Init() démarre le mode moniteur RX + autorise send_packet() en TX dans un thread dédié
     std::thread rx_thread([&ctx, is_master, init_ch]() {
         ctx.radio->Init([&ctx, is_master](const Packet& p) {
             handle_rx_packet(ctx, p, is_master);
         }, init_ch);
     });
 
-    // Attente de fin d'initialisation matérielle (~950 ms)
     std::this_thread::sleep_for(milliseconds(1100));
 
     if (is_master) {
@@ -247,7 +275,6 @@ int main(int argc, char** argv) {
 
     ctx.radio->StopRxLoop();
     if (rx_thread.joinable()) rx_thread.join();
-
     return 0;
 }
 

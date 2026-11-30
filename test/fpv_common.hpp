@@ -2,7 +2,6 @@
 
 #include "WiFiDriver.h"
 #include "RxPacket.h"
-#include "DeviceConfig.h"
 #include "logger.h"
 
 #include <libusb-1.0/libusb.h>
@@ -18,10 +17,11 @@
 #include <atomic>
 #include <iostream>
 #include <algorithm>
+#include <memory>
 
 using namespace std::chrono;
 
-// Identifiants matériels ASUS USB-AC56 (RTL8812AU)
+// Identifiants matériels ASUS USB-AC56 (Realtek RTL8812AU / Jaguar1)
 constexpr uint16_t USB_VID   = 0x0b05;
 constexpr uint16_t USB_PID   = 0x17d2;
 constexpr int      UDP_PORT  = 5600;
@@ -46,7 +46,7 @@ struct FpvHeader {
 };
 #pragma pack(pop)
 
-// En-tête Radiotap (MCS 2, 20 MHz, Short GI) + En-tête 802.11 Data
+// En-tête Radiotap minimal (MCS 2, 20 MHz, Short GI) + En-tête 802.11 Data
 const uint8_t RADIOTAP_HDR[] = {
     0x00, 0x00, 0x0d, 0x00, 0x00, 0x80, 0x08, 0x00, 0x08, 0x00, 0x37, 0x00, 0x02
 };
@@ -67,12 +67,15 @@ struct ChannelScore {
     steady_clock::time_point last_update;
 };
 
-// Contexte global partagé entre Maître et Esclave
 struct RadioContext {
     std::shared_ptr<IRadio> radio;
     std::mutex              mtx;
     std::atomic<uint8_t>    active_ch{149};
     std::atomic<bool>       running{true};
+
+    // Ordres délégués hors du callback USB RX (évite LIBUSB_ERROR_BUSY)
+    std::atomic<uint8_t>    pending_ch{0};
+    std::atomic<uint8_t>    pending_probe_ch{0};
 
     int                     udp_sock = -1;
     sockaddr_in             ground_addr{};
@@ -83,27 +86,32 @@ struct RadioContext {
     steady_clock::time_point last_rx_time = steady_clock::now();
 
     std::vector<ChannelScore> channels = {
-        {1}, {6}, {11},                 // Bande 2.4 GHz
-        {36}, {44}, {100}, {149}, {165} // Bande 5 GHz
+        {1}, {6}, {11},                 // Bande 2.4 GHz (portée / pénétration)
+        {36}, {44}, {100}, {149}, {165} // Bande 5 GHz (faible interférence)
     };
 
     void set_channel(uint8_t ch) {
         std::lock_guard<std::mutex> lock(mtx);
         uint8_t prev = active_ch.load();
-        bool same_band = ((prev < 36 && ch < 36) || (prev >= 36 && ch >= 36));
+        if (prev == ch) return;
 
-        if (same_band) {
-            // Saut ultra-rapide (~1.5 ms) sur la même bande
-            radio->FastRetune(ch);
-        } else {
-            // Basculement complet 2.4 GHz <-> 5 GHz (recalibrage RF/IQK)
-            SelectedChannel sc{};
-            sc.Channel       = ch;
-            sc.ChannelOffset = 0;
-            sc.ChannelWidth  = CHANNEL_WIDTH_20;
-            radio->SetMonitorChannel(sc);
+        bool same_band = ((prev < 36 && ch < 36) || (prev >= 36 && ch >= 36));
+        try {
+            if (same_band) {
+                // Saut ultra-rapide intra-bande (0 à 1 ms)
+                radio->FastRetune(ch);
+            } else {
+                // Basculement inter-bande 5 GHz <-> 2.4 GHz (calibration IQK)
+                SelectedChannel sc{};
+                sc.Channel       = ch;
+                sc.ChannelOffset = 0;
+                sc.ChannelWidth  = CHANNEL_WIDTH_20;
+                radio->SetMonitorChannel(sc);
+            }
+            active_ch.store(ch);
+        } catch (const std::exception& e) {
+            std::cerr << "[WARN] Echec changement canal " << (int)ch << ": " << e.what() << std::endl;
         }
-        active_ch.store(ch);
     }
 
     void send_frame(uint8_t type, uint16_t seq, uint8_t target_ch,
