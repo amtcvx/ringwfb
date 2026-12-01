@@ -3,8 +3,19 @@
 g++ -std=c++20 -O2 rf_tunnel.cpp -I../devourer/src -L../devourer/build -ldevourer -lusb-1.0 -lpthread -o rf_tunnel
 
 sudo ./rf_tunnel --master
+gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,encoding-name=H265,payload=96" ! \
+  rtpjitterbuffer latency=30 do-lost=true drop-on-latency=true ! \
+  rtph265depay ! h265parse ! avdec_h265 output-corrupt=false ! autovideosink sync=false
 
 sudo ./rf_tunnel --slave
+gst-launch-1.0 -v videotestsrc is-live=true pattern=ball ! \
+  video/x-raw,width=640,height=480,framerate=30/1 ! \
+  videoconvert ! video/x-raw,format=I420 ! \
+  x265enc tune=zerolatency bitrate=1800 speed-preset=ultrafast key-int-max=15 \
+    option-string="keyint=15:repeat-headers=1:bframes=0:scenecut=0:slices=4:vbv-maxrate=1800:vbv-bufsize=300" ! \
+  rtph265pay config-interval=1 pt=96 mtu=1100 aggregate-mode=zero-latency ! \
+  udpsink host=127.0.0.1 port=5600 sync=false
+
 
 ssh pprz@10.0.0.2
 
