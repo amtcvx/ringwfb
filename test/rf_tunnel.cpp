@@ -12,10 +12,13 @@ ssh pprz@10.0.0.2
 #include "WiFiDriver.h"
 #include "RxPacket.h"
 #include <libusb-1.0/libusb.h>
+
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -28,8 +31,6 @@ ssh pprz@10.0.0.2
 #include <thread>
 #include <unistd.h>
 #include <vector>
-#include <cstdio>
-#include <unistd.h>
 
 constexpr uint16_t USB_VID  = 0x0b05;
 constexpr uint16_t USB_PID  = 0x17d2;
@@ -44,19 +45,16 @@ const std::vector<uint8_t> SCAN_LIST = {
     1, 6, 11, 13
 };
 
-// 3 canaux de rendez-vous rapides pour ré-acquisition esclave (< 1.5 s)
-constexpr std::array<uint8_t, 3> RDV_CHANS = {149, 36, 6};
-
 enum PktType : uint8_t { PKT_HEARTBEAT = 0x01, PKT_IP_TUNNEL = 0x02 };
 
-// 11 octets Radiotap (20MHz + SGI + STBC 2 antennes) + 24 octets 802.11 Data
+// 11 octets Radiotap (20MHz + SGI + STBC 2 antennes) + 24 octets 802.11 Data (IBSS/Ad-Hoc)
 constexpr std::array<uint8_t, 35> TX_HEADER = {
     0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x08, 0x00,
     0x27, 0x24, 0x00, // known=0x27, flags=SGI|STBC|20MHz, mcs=0 (index 10)
-    0x08, 0x01, 0x00, 0x00,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // Dst MAC (Broadcast)
-    0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, // Src MAC
-    0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, // BSSID de filtrage
+    0x08, 0x00, 0x00, 0x00, // Frame Control = Data (0x08, 0x00)
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // Addr1 : Dst MAC (Broadcast)
+    0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, // Addr2 : Src MAC
+    0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, // Addr3 : BSSID de filtrage (offset 16 dans 802.11)
     0x00, 0x00
 };
 
@@ -85,12 +83,13 @@ static int setup_tun(const char* name, const char* cidr) {
 }
 class RadioEngine {
 public:
-    std::atomic<uint8_t> current_chan{CHAN_5G};
-    std::atomic<int8_t>  last_rssi{-100};
-    std::atomic<int8_t>  last_snr{0};
-    std::atomic<int8_t>  remote_rssi{-100};
-    std::atomic<int8_t>  remote_snr{0};
-    std::atomic<int64_t> last_rx_ms{0};
+    std::atomic<uint8_t>  current_chan{CHAN_5G};
+    std::atomic<int8_t>   last_rssi{-100};
+    std::atomic<int8_t>   last_snr{0};
+    std::atomic<int8_t>   remote_rssi{-100};
+    std::atomic<int8_t>   remote_snr{0};
+    std::atomic<int64_t>  last_rx_ms{0};
+    std::atomic<uint32_t> rx_raw_cnt{0};
 
     ~RadioEngine() {
         if (rx_thread_.joinable()) rx_thread_.detach();
@@ -98,7 +97,7 @@ public:
 
     bool init(int tun_fd) {
         tun_fd_ = tun_fd;
-        setenv("DEVOURER_RX_NOISE_FLOOR", "1", 1); // Active la mesure matérielle NHM sans trame
+        setenv("DEVOURER_RX_NOISE_FLOOR", "1", 1);
 
         libusb_init(&ctx_);
         handle_ = libusb_open_device_with_vid_pid(ctx_, USB_VID, USB_PID);
@@ -108,7 +107,7 @@ public:
         libusb_claim_interface(handle_, 0);
 
         auto logger = std::make_shared<Logger>();
-        logger->set_level(Logger::Level::Error);
+        logger->set_level(Logger::Level::Warn);
 
         driver_ = std::make_unique<WiFiDriver>(logger);
         radio_  = driver_->CreateRadio(handle_);
@@ -120,13 +119,13 @@ public:
             radio_->StartRxLoop([this](const Packet& pkt) { on_rx(pkt); });
         });
 
-        last_rx_ms = now_ms();
+        last_rx_ms = 0; // Démarre en état non-synchronisé
         return true;
     }
 
     void send_frame(PktType type, const void* data, size_t len, uint8_t mcs) {
         std::vector<uint8_t> buf(TX_HEADER.begin(), TX_HEADER.end());
-        buf.at(10) = (mcs > 7) ? 7 : mcs;
+        buf.at(10) = (mcs > 7) ? 7 : mcs; // 1SS forcé -> même flux sur 2 antennes
         buf.push_back(static_cast<uint8_t>(type));
         const auto* ptr = static_cast<const uint8_t*>(data);
         buf.insert(buf.end(), ptr, ptr + len);
@@ -140,7 +139,6 @@ public:
         std::lock_guard<std::mutex> lk(tx_mtx_);
         radio_->FastRetune(new_chan);
         current_chan = new_chan;
-        std::cout << "\n[RF] Bascule sur canal " << static_cast<int>(new_chan) << std::endl;
     }
 
     uint8_t micro_scan() {
@@ -182,15 +180,13 @@ public:
 
 private:
     void on_rx(const Packet& pkt) {
+        rx_raw_cnt++;
         if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX || pkt.RxAtrib.crc_err) return;
 
         size_t fcs_len = pkt.RxAtrib.fcs_present ? 4 : 0;
         if (pkt.Data.size() <= 25 + fcs_len) return;
-
-        // Vérification du BSSID (offset 16 dans la trame 802.11 = offset 27 dans TX_HEADER)
         if (std::memcmp(pkt.Data.data() + 16, TX_HEADER.data() + 27, 6) != 0) return;
 
-        // Meilleur RSSI et SNR entre les deux antennes (chaîne A [0] et chaîne B)
         uint8_t raw_rssi = std::max(pkt.RxAtrib.rssi[0], pkt.RxAtrib.rssi[1]);
         last_rssi  = static_cast<int8_t>(static_cast<int>(raw_rssi) - 100);
         last_snr   = std::max(pkt.RxAtrib.snr[0], pkt.RxAtrib.snr[1]);
@@ -231,51 +227,55 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    int console_fd = dup(STDOUT_FILENO);       // Sauvegarde le vrai terminal
+    // Sauvegarde du terminal et redirection de stdout (logs JSON devourer) vers /dev/null
+    int console_fd    = dup(STDOUT_FILENO);
     FILE* console_out = fdopen(console_fd, "w");
-    std::freopen("/dev/null", "w", stdout);    // Absorbe tous les {"ev":"init.timing",...} de devourer
+    std::freopen("/dev/null", "w", stdout);
 
     RadioEngine engine;
     if (!engine.init(tun_fd)) {
-        std::cerr << "Adaptateur 0b05:17d2 introuvable\n";
+        std::fprintf(console_out, "Erreur : Adaptateur 0b05:17d2 introuvable\n");
         return 1;
     }
 
     std::atomic<bool> running{true};
     std::thread tun_thread([&]() {
-        uint8_t ip_buf[1600];
+        std::array<uint8_t, 1600> ip_buf{};
         while (running) {
-            ssize_t n = read(tun_fd, ip_buf, sizeof(ip_buf));
+            ssize_t n = read(tun_fd, ip_buf.data(), ip_buf.size());
             if (n > 0) {
                 uint8_t mcs = (engine.last_snr < 12) ? 0 : 3;
-                engine.send_frame(PKT_IP_TUNNEL, ip_buf, n, mcs);
+                engine.send_frame(PKT_IP_TUNNEL, ip_buf.data(), n, mcs);
             }
         }
     });
 
     uint32_t seq = 0;
-    uint8_t target_chan = engine.current_chan.load();
+    uint8_t target_chan = CHAN_5G;
     int announce_cnt = 0;
-    size_t rdv_idx = 0;
     int64_t last_print_ms = 0, last_rdv_ms = 0;
 
     while (running) {
         int64_t now     = RadioEngine::now_ms();
-        int64_t silence = now - engine.last_rx_ms;
+        int64_t silence = (engine.last_rx_ms > 0) ? (now - engine.last_rx_ms) : 999999;
+        bool link_up    = (silence < 300);
 
         if (is_master) {
             if (announce_cnt > 0) {
                 if (--announce_cnt == 0) engine.switch_channel(target_chan);
-            } else if (silence > 3000) {
-                target_chan = CHAN_2G;
+            } else if (!link_up) {
+                // Reste fixe sur CHAN_5G (149) tant que l'esclave n'est pas accroché
+                target_chan = CHAN_5G;
                 engine.switch_channel(target_chan);
-            } else if (silence > 250 || engine.last_snr < 11) {
+            } else if (engine.last_snr < 11) {
+                // Lien établi mais dégradé : lance le micro-scan sur les 29 canaux
                 target_chan  = engine.micro_scan();
                 announce_cnt = 4;
             }
-        } else if (silence > 500 && (now - last_rdv_ms) >= 500) {
+        } else if (!link_up && (now - last_rdv_ms) >= 500) {
+            // L'esclave alterne toutes les 500 ms entre 5 GHz (149) et 2.4 GHz (6)
             last_rdv_ms = now;
-            engine.switch_channel(RDV_CHANS[rdv_idx++ % RDV_CHANS.size()]);
+            engine.switch_channel((engine.current_chan == CHAN_5G) ? CHAN_2G : CHAN_5G);
         }
 
         HeartbeatMsg hb{HB_MAGIC, seq++, engine.current_chan.load(), target_chan,
@@ -284,12 +284,13 @@ int main(int argc, char** argv) {
 
         if (now - last_print_ms >= 1000) {
             last_print_ms = now;
-            const char* state = (silence < 250) ? "OK   " : "PERTE";
+            const char* state = link_up ? "OK   " : "PERTE";
             std::fprintf(console_out,
-                "\r[%s] CH:%d | Local RSSI:%ddBm SNR:%ddB | Peer RSSI:%ddBm SNR:%ddB   ",
+                "\r[%s] CH:%3d | Local RSSI:%4ddBm SNR:%2ddB | Peer RSSI:%4ddBm SNR:%2ddB | RX_RAW:%u   ",
                 state, engine.current_chan.load(),
                 engine.last_rssi.load(), engine.last_snr.load(),
-                engine.remote_rssi.load(), engine.remote_snr.load());
+                engine.remote_rssi.load(), engine.remote_snr.load(),
+                engine.rx_raw_cnt.load());
             std::fflush(console_out);
         }
 
