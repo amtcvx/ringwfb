@@ -1,9 +1,4 @@
 /*
-sudo ./rf_tunnel --slave
-[PERTE] CH:149 | Local RSSI: -22dBm SNR:48dB | Peer RSSI: -24dBm SNR:58dB | TX:1 RX:1   devourer [E] rtw_read(0454), sizeof(T) = 1, rc = -6 (LIBUSB_ERROR_BUSY)
-terminate called after throwing an instance of 'std::ios_base::failure[abi:cxx11]'
-  what():  rtw_read: iostream error
-Aborted
 
 g++ -std=c++20 -O2 rf_tunnel.cpp -I../devourer/src -L../devourer/build -ldevourer -lusb-1.0 -lpthread -o rf_tunnel
 
@@ -123,6 +118,7 @@ static void clamp_tcp_mss(uint8_t* ip, size_t len, uint16_t max_mss) {
 class RadioEngine {
 public:
     std::atomic<uint8_t>  current_chan{CHAN_5G};
+    std::atomic<uint8_t>  requested_chan{CHAN_5G};
     std::atomic<int8_t>   last_rssi{-100};
     std::atomic<int8_t>   last_snr{0};
     std::atomic<int8_t>   remote_rssi{-100};
@@ -181,14 +177,18 @@ public:
         buf.insert(buf.end(), ptr, ptr + len);
 
         std::lock_guard<std::mutex> lk(tx_mtx_);
-        if (radio_->send_packet(buf.data(), buf.size())) tx_ok_cnt++;
+        try {
+            if (radio_->send_packet(buf.data(), buf.size())) tx_ok_cnt++;
+        } catch (const std::exception&) {}
     }
 
     void switch_channel(uint8_t new_chan) {
         if (current_chan == new_chan) return;
         std::lock_guard<std::mutex> lk(tx_mtx_);
-        radio_->FastRetune(new_chan);
-        current_chan = new_chan;
+        try {
+            radio_->FastRetune(new_chan);
+            current_chan = new_chan;
+        } catch (const std::exception&) {}
     }
 
     static int64_t now_ms() {
@@ -223,7 +223,7 @@ private:
             remote_snr     = hb->peer_snr;
             remote_link_ok = (hb->link_ok != 0);
             uint8_t desired = (hb->next_chan != hb->active_chan) ? hb->next_chan : hb->active_chan;
-            if (desired != current_chan) switch_channel(desired);
+            requested_chan.store(desired);
         } else if (type == PKT_IP_TUNNEL && avail > 4 + fcs_len) {
             write(tun_fd_, it + 4, avail - 4 - fcs_len);
         }
@@ -295,16 +295,22 @@ int main(int argc, char** argv) {
                 target_chan = next_ch;
 
                 if (link_up) {
-                    announce_cnt = 3; // Préavis 75 ms si encore audible
+                    announce_cnt = 3;
                 } else {
-                    engine.switch_channel(target_chan); // Saut immédiat si brouillage total
+                    engine.switch_channel(target_chan);
                 }
             }
-        } else if (!link_up && engine.last_rx_ms > 0 && (now - last_hop_ms) >= 350) {
-            last_hop_ms = now;
-            uint8_t next_ch = SAFE_CHANS.at(++safe_idx % SAFE_CHANS.size());
-            if (next_ch == engine.current_chan) next_ch = SAFE_CHANS.at(++safe_idx % SAFE_CHANS.size());
-            engine.switch_channel(next_ch);
+        } else {
+            uint8_t req = engine.requested_chan.load();
+            if (link_up && req != engine.current_chan) {
+                engine.switch_channel(req);
+            } else if (!link_up && engine.last_rx_ms > 0 && (now - last_hop_ms) >= 400) {
+                last_hop_ms = now;
+                uint8_t next_ch = SAFE_CHANS.at(++safe_idx % SAFE_CHANS.size());
+                if (next_ch == engine.current_chan) next_ch = SAFE_CHANS.at(++safe_idx % SAFE_CHANS.size());
+                engine.requested_chan.store(next_ch);
+                engine.switch_channel(next_ch);
+            }
         }
 
         HeartbeatMsg hb{HB_MAGIC, seq++, engine.current_chan.load(), target_chan,
