@@ -120,8 +120,13 @@ public:
         radio_  = driver_->CreateRadio(handle_, nullptr, usb_lock_);
         if (!radio_) return false;
 
+        // 1. SetTxMode AVANT InitWrite (identique à examples/tx/main.cpp)
+        auto mode = devourer::parse_tx_mode_str("MCS0/20/SGI");
+        mode.stbc = 1; // Active STBC sur les 2 antennes
+        radio_->SetTxMode(mode);
+
+        // 2. InitWrite EN SECOND
         radio_->InitWrite(SelectedChannel{CHAN_5G, 0, CHANNEL_WIDTH_20});
-        radio_->SetTxMode(devourer::parse_tx_mode_str("MCS0/20/SGI/STBC"));
 
         usb_thread_ = std::thread([this]() {
             while (!usb_stop_) {
