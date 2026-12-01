@@ -39,14 +39,13 @@ ssh pprz@10.0.0.2
 constexpr uint16_t USB_VID  = 0x0b05;
 constexpr uint16_t USB_PID  = 0x17d2;
 constexpr uint8_t  CHAN_5G  = 149;
-constexpr uint16_t FPV_PORT = 5600;       // Port UDP FPV standard (GStreamer / mpv)
+constexpr uint16_t FPV_PORT = 5600;       // Port UDP FPV H.265 (GStreamer / mpv)
 constexpr uint32_t HB_MAGIC = 0x48425431; // "HBT1"
 
 constexpr std::array<uint8_t, 4> SAFE_CHANS = {149, 36, 100, 6};
 
 enum PktType : uint8_t { PKT_HEARTBEAT = 0x01, PKT_IP_TUNNEL = 0x02, PKT_FPV_UDP = 0x03 };
 
-// 24 octets en-tête 802.11 Probe-Req
 constexpr std::array<uint8_t, 24> MAC_HEADER = {
     0x40, 0x00, 0x00, 0x00,
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -114,7 +113,7 @@ public:
     std::atomic<bool>     remote_link_ok{false};
     std::atomic<int64_t>  last_rx_ms{0};
     std::atomic<uint32_t> rx_raw_cnt{0}, tx_ok_cnt{0}, fpv_pkts{0};
-    std::vector<uint8_t>  rtap_ctrl, rtap_fpv;
+    std::vector<uint8_t>  rtap_hdr;
 
     ~RadioEngine() {
         usb_stop_ = true;
@@ -137,10 +136,9 @@ public:
         radio_  = driver_->CreateRadio(handle_, nullptr, usb_lock_);
         if (!radio_) return false;
 
-        // MCS0/20/SGI pour contrôle/SSH, MCS4/20/SGI (43.3 Mbps, 2 antennes CDD) pour vidéo FPV
-        rtap_ctrl = devourer::build_stream_radiotap(devourer::parse_tx_mode_str("MCS0/20/SGI"));
-        rtap_fpv  = devourer::build_stream_radiotap(devourer::parse_tx_mode_str("MCS4/20/SGI"));
-        radio_->SetTxMode(devourer::parse_tx_mode_str("MCS0/20/SGI"));
+        // En-tête rate-less + débit MCS5/20/SGI (57.8 Mbps, 2 antennes CDD) pour H.265 fluide
+        rtap_hdr = {0x00, 0x00, 0x0a, 0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x00};
+        radio_->SetTxMode(devourer::parse_tx_mode_str("MCS5/20/SGI"));
         radio_->InitWrite(SelectedChannel{CHAN_5G, 0, CHANNEL_WIDTH_20});
         if (auto* rtl = dynamic_cast<IRtlRadio*>(radio_.get())) rtl->SetCcaGates(true, true);
 
@@ -153,14 +151,13 @@ public:
         return true;
     }
 
-    // Zéro-copie : envoie directement un tampon pré-assemblé [Radiotap + MAC + Type + Magic + Payload]
     void send_prebuilt(const uint8_t* frame, size_t total_len) {
         std::lock_guard<std::mutex> lk(tx_mtx_);
         try { if (radio_->send_packet(frame, total_len)) tx_ok_cnt++; } catch (const std::exception&) {}
     }
 
     void send_ctrl(PktType type, const void* data, size_t len) {
-        std::vector<uint8_t> buf = rtap_ctrl;
+        std::vector<uint8_t> buf = rtap_hdr;
         buf.insert(buf.end(), MAC_HEADER.begin(), MAC_HEADER.end());
         buf.push_back(static_cast<uint8_t>(type));
         if (type == PKT_IP_TUNNEL) {
@@ -204,7 +201,6 @@ private:
             remote_rssi = hb->peer_rssi; remote_snr = hb->peer_snr; remote_link_ok = (hb->link_ok != 0);
             requested_chan.store((hb->next_chan != hb->active_chan) ? hb->next_chan : hb->active_chan);
         } else if (type == PKT_FPV_UDP && avail > 4 + fcs) {
-            // Zéro-copie RX : pousse le pointeur span directement dans le socket UDP local (port 5600)
             sendto(udp_fd_, it + 4, avail - 4 - fcs, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&fpv_dst_), sizeof(fpv_dst_));
             fpv_pkts++;
         } else if (type == PKT_IP_TUNNEL && avail > 4 + fcs) {
@@ -230,8 +226,11 @@ int main(int argc, char** argv) {
     int tun_fd = setup_tun("tun0", tun_ip);
     if (tun_fd < 0) return 1;
 
-    // Socket UDP port 5600 : écoute sur l'Esclave, émet vers 127.0.0.1:5600 sur le Maître
     int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int rcv_buf = 2 * 1024 * 1024; // Tampon UDP 2 Mo pour absorber les trames clés H.265
+    setsockopt(udp_fd, SOL_SOCKET, SO_RCVBUF, &rcv_buf, sizeof(rcv_buf));
+    setsockopt(udp_fd, SOL_SOCKET, SO_SNDBUF, &rcv_buf, sizeof(rcv_buf));
+
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port   = htons(FPV_PORT);
@@ -250,7 +249,6 @@ int main(int argc, char** argv) {
 
     std::atomic<bool> running{true};
 
-    // Thread 1 : Tunnel IP / SSH
     std::thread tun_thread([&]() {
         std::array<uint8_t, 1600> ip_buf{};
         while (running) {
@@ -259,16 +257,15 @@ int main(int argc, char** argv) {
         }
     });
 
-    // Thread 2 (Esclave uniquement) : Lecture UDP FPV zéro-copie dans un tampon pré-alloué
     std::thread fpv_thread([&]() {
         if (is_master) return;
-        std::vector<uint8_t> zc_buf = engine.rtap_fpv;
+        std::vector<uint8_t> zc_buf = engine.rtap_hdr;
         zc_buf.insert(zc_buf.end(), MAC_HEADER.begin(), MAC_HEADER.end());
         zc_buf.push_back(PKT_FPV_UDP);
         uint32_t m = HB_MAGIC;
         zc_buf.insert(zc_buf.end(), reinterpret_cast<uint8_t*>(&m), reinterpret_cast<uint8_t*>(&m) + 4);
         const size_t hdr_len = zc_buf.size();
-        zc_buf.resize(hdr_len + 1450); // Place directe pour le datagramme UDP (0 copie mémoire)
+        zc_buf.resize(hdr_len + 1450);
 
         while (running) {
             ssize_t n = recv(udp_fd, zc_buf.data() + hdr_len, 1450, 0);
@@ -276,18 +273,20 @@ int main(int argc, char** argv) {
         }
     });
 
-    uint32_t seq = 0; uint8_t target_chan = CHAN_5G; int announce_cnt = 0; size_t safe_idx = 0;
+    uint32_t seq = 0; uint8_t target_chan = CHAN_5G; int announce_cnt = 0, jam_cnt = 0; size_t safe_idx = 0;
     int64_t last_print_ms = 0, last_hop_ms = 0;
 
     while (running) {
         int64_t now = RadioEngine::now_ms();
         int64_t silence = (engine.last_rx_ms > 0) ? (now - engine.last_rx_ms) : 999999;
-        bool link_up = (silence < 180);
-        bool jammed  = !link_up || !engine.remote_link_ok || (engine.last_snr < 15) || (engine.remote_snr < 15);
+        bool link_up = (silence < 450);
+        bool raw_jam = !link_up || !engine.remote_link_ok || (engine.last_snr < 14) || (engine.remote_snr < 14);
+        jam_cnt = raw_jam ? (jam_cnt + 1) : 0;
+        bool jammed = (jam_cnt >= 4);
 
         if (is_master) {
             if (announce_cnt > 0) { if (--announce_cnt == 0) engine.switch_channel(target_chan); }
-            else if (engine.last_rx_ms > 0 && jammed && (now - last_hop_ms) >= 250) {
+            else if (engine.last_rx_ms > 0 && jammed && (now - last_hop_ms) >= 350) {
                 last_hop_ms = now;
                 uint8_t next_ch = SAFE_CHANS.at(++safe_idx % SAFE_CHANS.size());
                 if (next_ch == engine.current_chan) next_ch = SAFE_CHANS.at(++safe_idx % SAFE_CHANS.size());
@@ -297,7 +296,7 @@ int main(int argc, char** argv) {
         } else {
             uint8_t req = engine.requested_chan.load();
             if (link_up && req != engine.current_chan) engine.switch_channel(req);
-            else if (!link_up && engine.last_rx_ms > 0 && (now - last_hop_ms) >= 250) {
+            else if (!link_up && engine.last_rx_ms > 0 && (now - last_hop_ms) >= 350) {
                 last_hop_ms = now;
                 uint8_t next_ch = SAFE_CHANS.at(++safe_idx % SAFE_CHANS.size());
                 if (next_ch == engine.current_chan) next_ch = SAFE_CHANS.at(++safe_idx % SAFE_CHANS.size());
