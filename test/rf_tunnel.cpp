@@ -193,11 +193,11 @@ public:
     uint8_t micro_scan() {
         uint8_t saved_chan = current_chan.load();
         uint8_t prev_band  = (saved_chan > 14) ? 5 : 2;
-        uint8_t best_chan  = saved_chan;
+        uint8_t best_chan  = (saved_chan == CHAN_5G) ? CHAN_2G : CHAN_5G;
         int best_score     = -9999;
 
         for (uint8_t ch : SCAN_LIST) {
-            if (ch == saved_chan) continue;
+            if (ch == saved_chan) continue; // Exclut le canal brouillé actuel
             uint8_t band = (ch > 14) ? 5 : 2;
             { std::lock_guard<std::mutex> lk(tx_mtx_); radio_->FastRetune(ch); }
             std::this_thread::sleep_for(std::chrono::milliseconds((band != prev_band) ? 15 : 6));
@@ -296,26 +296,32 @@ int main(int argc, char** argv) {
 
     uint32_t seq = 0;
     uint8_t target_chan = CHAN_5G;
-    int announce_cnt = 0, low_snr_cnt = 0;
-    int64_t last_print_ms = 0;
+    int announce_cnt = 0;
+    size_t scan_idx = 0;
+    int64_t last_print_ms = 0, last_rdv_ms = 0;
 
     while (running) {
-        int64_t now     = RadioEngine::now_ms();
-        int64_t silence = (engine.last_rx_ms > 0) ? (now - engine.last_rx_ms) : 999999;
-        bool link_up    = (silence < 600);
+        int64_t now      = RadioEngine::now_ms();
+        int64_t silence  = (engine.last_rx_ms > 0) ? (now - engine.last_rx_ms) : 999999;
+        bool link_up     = (silence < 600);
+        int8_t worst_snr = std::min(engine.last_snr.load(), engine.remote_snr.load());
 
         if (is_master) {
             if (announce_cnt > 0) {
                 if (--announce_cnt == 0) engine.switch_channel(target_chan);
-            } else if (link_up && engine.last_snr < 11) {
-                if (++low_snr_cnt >= 10) { // Attend 250 ms de SNR faible avant de scanner
-                    low_snr_cnt  = 0;
-                    target_chan  = engine.micro_scan();
-                    announce_cnt = 4;
+            } else if ((link_up && worst_snr < 14) || (!link_up && engine.last_rx_ms > 0 && silence >= 600)) {
+                target_chan = engine.micro_scan();
+                if (link_up) {
+                    announce_cnt = 4; // Préavis 100 ms si lien encore audible
+                } else {
+                    engine.switch_channel(target_chan); // Saut immédiat si brouillage total
                 }
-            } else {
-                low_snr_cnt = 0;
             }
+        } else if (!link_up && engine.last_rx_ms > 0 && (now - last_rdv_ms) >= 400) {
+            last_rdv_ms = now;
+            uint8_t next_try = SCAN_LIST.at(scan_idx++ % SCAN_LIST.size());
+            if (next_try == engine.current_chan) next_try = SCAN_LIST.at(scan_idx++ % SCAN_LIST.size());
+            engine.switch_channel(next_try);
         }
 
         HeartbeatMsg hb{HB_MAGIC, seq++, engine.current_chan.load(), target_chan,
