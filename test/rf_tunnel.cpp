@@ -1,4 +1,9 @@
 /*
+sudo ./rf_tunnel --slave
+[PERTE] CH:149 | Local RSSI: -22dBm SNR:48dB | Peer RSSI: -24dBm SNR:58dB | TX:1 RX:1   devourer [E] rtw_read(0454), sizeof(T) = 1, rc = -6 (LIBUSB_ERROR_BUSY)
+terminate called after throwing an instance of 'std::ios_base::failure[abi:cxx11]'
+  what():  rtw_read: iostream error
+Aborted
 
 g++ -std=c++20 -O2 rf_tunnel.cpp -I../devourer/src -L../devourer/build -ldevourer -lusb-1.0 -lpthread -o rf_tunnel
 
