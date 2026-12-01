@@ -114,9 +114,11 @@ public:
         driver_ = std::make_unique<WiFiDriver>(logger);
         radio_  = driver_->CreateRadio(handle_);
 
-        // 1. InitWrite EN PREMIER, puis SetTxMode EN SECOND (20 MHz + SGI + STBC 2 antennes)
+        // 1. InitWrite EN PREMIER, puis SetTxMode explicite (20 MHz + SGI + STBC 2 antennes)
         radio_->InitWrite(SelectedChannel{CHAN_5G, 0, CHANNEL_WIDTH_20});
-        radio_->SetTxMode(devourer::parse_tx_mode_str("MCS0/20/SGI/STBC"));
+        auto tx_mode = devourer::parse_tx_mode_str("MCS0/20/SGI");
+        tx_mode.stbc = 1;
+        radio_->SetTxMode(tx_mode);
 
         usb_thread_ = std::thread([this]() {
             while (!usb_stop_) {
