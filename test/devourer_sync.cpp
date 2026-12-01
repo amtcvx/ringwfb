@@ -14,10 +14,6 @@ ping 10.0.0.2
 ssh pprz@10.0.0.2
 
 */
-// Compilation : g++ -std=c++20 -O2 devourer_sync.cpp -I/chemin/devourer/src -L/chemin/devourer/build -ldevourer -lusb-1.0 -lpthread -o devourer_sync
-// Lancement   : sudo ./devourer_sync --master   (puis: sudo ip addr add 10.0.0.1/24 dev tun0 && sudo ip link set tun0 mtu 1400 up)
-//               sudo ./devourer_sync --slave    (puis: sudo ip addr add 10.0.0.2/24 dev tun0 && sudo ip link set tun0 mtu 1400 up)
-
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
