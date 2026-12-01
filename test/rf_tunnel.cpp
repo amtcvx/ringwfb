@@ -36,15 +36,11 @@ ssh pprz@10.0.0.2
 
 constexpr uint16_t USB_VID  = 0x0b05;
 constexpr uint16_t USB_PID  = 0x17d2;
-constexpr uint8_t  CHAN_5G  = 149;        // Canal nominal 5 GHz
-constexpr uint8_t  CHAN_2G  = 6;          // Canal de secours 2.4 GHz
+constexpr uint8_t  CHAN_5G  = 149;        // Canal initial 5 GHz
 constexpr uint32_t HB_MAGIC = 0x48425431; // "HBT1"
 
-const std::vector<uint8_t> SCAN_LIST = {
-    149, 153, 157, 161, 165, 36, 40, 44, 48, 52, 56, 60, 64,
-    100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
-    1, 6, 11, 13
-};
+// Anneau déterministe : 5 GHz UNII-3 (149), UNII-1 (36), UNII-2C (100), 2.4 GHz (6)
+constexpr std::array<uint8_t, 4> SAFE_CHANS = {149, 36, 100, 6};
 
 enum PktType : uint8_t { PKT_HEARTBEAT = 0x01, PKT_IP_TUNNEL = 0x02 };
 
@@ -66,6 +62,7 @@ struct HeartbeatMsg {
     uint8_t  next_chan   = CHAN_5G;
     int8_t   peer_rssi   = -100;
     int8_t   peer_snr    = 0;
+    uint8_t  link_ok     = 0; // 1 si l'émetteur entend son pair
 };
 #pragma pack(pop)
 
@@ -125,6 +122,7 @@ public:
     std::atomic<int8_t>   last_snr{0};
     std::atomic<int8_t>   remote_rssi{-100};
     std::atomic<int8_t>   remote_snr{0};
+    std::atomic<bool>     remote_link_ok{false};
     std::atomic<int64_t>  last_rx_ms{0};
     std::atomic<uint32_t> rx_raw_cnt{0};
     std::atomic<uint32_t> tx_ok_cnt{0};
@@ -138,8 +136,6 @@ public:
 
     bool init(int tun_fd) {
         tun_fd_ = tun_fd;
-        setenv("DEVOURER_RX_NOISE_FLOOR", "1", 1);
-
         auto logger = std::make_shared<Logger>();
         logger->set_level(Logger::Level::Error);
 
@@ -190,30 +186,6 @@ public:
         current_chan = new_chan;
     }
 
-    uint8_t micro_scan() {
-        uint8_t saved_chan = current_chan.load();
-        uint8_t prev_band  = (saved_chan > 14) ? 5 : 2;
-        uint8_t best_chan  = (saved_chan == CHAN_5G) ? CHAN_2G : CHAN_5G;
-        int best_score     = -9999;
-
-        for (uint8_t ch : SCAN_LIST) {
-            if (ch == saved_chan) continue; // Exclut le canal brouillé actuel
-            uint8_t band = (ch > 14) ? 5 : 2;
-            { std::lock_guard<std::mutex> lk(tx_mtx_); radio_->FastRetune(ch); }
-            std::this_thread::sleep_for(std::chrono::milliseconds((band != prev_band) ? 15 : 6));
-            prev_band = band;
-
-            auto qual = radio_->GetRxQuality();
-            int noise = (qual.abs_noise_floor_dbm < 0)
-                            ? static_cast<int>(qual.abs_noise_floor_dbm)
-                            : static_cast<int>(qual.noise_floor_dbm);
-            int score = -noise + ((band == 5) ? 10 : 0);
-            if (score > best_score) { best_score = score; best_chan = ch; }
-        }
-        { std::lock_guard<std::mutex> lk(tx_mtx_); radio_->FastRetune(saved_chan); }
-        return best_chan;
-    }
-
     static int64_t now_ms() {
         using namespace std::chrono;
         return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
@@ -233,7 +205,7 @@ private:
         uint8_t raw_rssi = std::max(*pkt.RxAtrib.rssi, *(pkt.RxAtrib.rssi + 1));
         int8_t pkt_snr   = std::max(*pkt.RxAtrib.snr, *(pkt.RxAtrib.snr + 1));
         last_rssi  = static_cast<int8_t>(static_cast<int>(raw_rssi) - 100);
-        last_snr   = (last_snr == 0) ? pkt_snr : static_cast<int8_t>((last_snr * 7 + pkt_snr) / 8);
+        last_snr   = (last_snr == 0) ? pkt_snr : static_cast<int8_t>((last_snr * 3 + pkt_snr) / 4);
         last_rx_ms = now_ms();
 
         uint8_t type = *(it - 1);
@@ -242,8 +214,9 @@ private:
 
         if (type == PKT_HEARTBEAT && avail >= sizeof(HeartbeatMsg)) {
             const auto* hb = reinterpret_cast<const HeartbeatMsg*>(it);
-            remote_rssi = hb->peer_rssi;
-            remote_snr  = hb->peer_snr;
+            remote_rssi    = hb->peer_rssi;
+            remote_snr     = hb->peer_snr;
+            remote_link_ok = (hb->link_ok != 0);
             uint8_t desired = (hb->next_chan != hb->active_chan) ? hb->next_chan : hb->active_chan;
             if (desired != current_chan) switch_channel(desired);
         } else if (type == PKT_IP_TUNNEL && avail > 4 + fcs_len) {
@@ -297,35 +270,41 @@ int main(int argc, char** argv) {
     uint32_t seq = 0;
     uint8_t target_chan = CHAN_5G;
     int announce_cnt = 0;
-    size_t scan_idx = 0;
-    int64_t last_print_ms = 0, last_rdv_ms = 0;
+    size_t safe_idx = 0;
+    int64_t last_print_ms = 0, last_hop_ms = 0;
 
     while (running) {
-        int64_t now      = RadioEngine::now_ms();
-        int64_t silence  = (engine.last_rx_ms > 0) ? (now - engine.last_rx_ms) : 999999;
-        bool link_up     = (silence < 600);
-        int8_t worst_snr = std::min(engine.last_snr.load(), engine.remote_snr.load());
+        int64_t now     = RadioEngine::now_ms();
+        int64_t silence = (engine.last_rx_ms > 0) ? (now - engine.last_rx_ms) : 999999;
+        bool link_up    = (silence < 350);
+        bool jammed     = !link_up || !engine.remote_link_ok ||
+                          (engine.last_snr < 14) || (engine.remote_snr < 14);
 
         if (is_master) {
             if (announce_cnt > 0) {
                 if (--announce_cnt == 0) engine.switch_channel(target_chan);
-            } else if ((link_up && worst_snr < 14) || (!link_up && engine.last_rx_ms > 0 && silence >= 600)) {
-                target_chan = engine.micro_scan();
+            } else if (engine.last_rx_ms > 0 && jammed && (now - last_hop_ms) >= 500) {
+                last_hop_ms = now;
+                uint8_t next_ch = SAFE_CHANS.at(++safe_idx % SAFE_CHANS.size());
+                if (next_ch == engine.current_chan) next_ch = SAFE_CHANS.at(++safe_idx % SAFE_CHANS.size());
+                target_chan = next_ch;
+
                 if (link_up) {
-                    announce_cnt = 4; // Préavis 100 ms si lien encore audible
+                    announce_cnt = 3; // Préavis 75 ms si encore audible
                 } else {
                     engine.switch_channel(target_chan); // Saut immédiat si brouillage total
                 }
             }
-        } else if (!link_up && engine.last_rx_ms > 0 && (now - last_rdv_ms) >= 400) {
-            last_rdv_ms = now;
-            uint8_t next_try = SCAN_LIST.at(scan_idx++ % SCAN_LIST.size());
-            if (next_try == engine.current_chan) next_try = SCAN_LIST.at(scan_idx++ % SCAN_LIST.size());
-            engine.switch_channel(next_try);
+        } else if (!link_up && engine.last_rx_ms > 0 && (now - last_hop_ms) >= 350) {
+            last_hop_ms = now;
+            uint8_t next_ch = SAFE_CHANS.at(++safe_idx % SAFE_CHANS.size());
+            if (next_ch == engine.current_chan) next_ch = SAFE_CHANS.at(++safe_idx % SAFE_CHANS.size());
+            engine.switch_channel(next_ch);
         }
 
         HeartbeatMsg hb{HB_MAGIC, seq++, engine.current_chan.load(), target_chan,
-                        engine.last_rssi.load(), engine.last_snr.load()};
+                        engine.last_rssi.load(), engine.last_snr.load(),
+                        static_cast<uint8_t>(link_up ? 1 : 0)};
         engine.send_frame(PKT_HEARTBEAT, &hb, sizeof(hb));
 
         if (now - last_print_ms >= 1000) {
