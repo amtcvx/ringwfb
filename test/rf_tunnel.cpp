@@ -51,7 +51,7 @@ constexpr std::array<uint8_t, 34> TX_HEADER = {
     0x00, 0x00, 0x0a, 0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x00, // Radiotap TX_FLAGS
     0x40, 0x00, 0x00, 0x00,                                     // FC: Mgmt/Probe-Req
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff,                         // Addr1: Broadcast
-    0x57, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr2: SA
+    0x57, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr2: SA (offset 10 dans 802.11)
     0x57, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr3: BSSID (offset 16 dans 802.11)
     0x80, 0x00                                                  // Seq Ctrl
 };
@@ -88,6 +88,7 @@ public:
     std::atomic<int8_t>   remote_snr{0};
     std::atomic<int64_t>  last_rx_ms{0};
     std::atomic<uint32_t> rx_raw_cnt{0};
+    std::atomic<uint32_t> tx_ok_cnt{0};
 
     ~RadioEngine() {
         usb_stop_ = true;
@@ -113,11 +114,10 @@ public:
         driver_ = std::make_unique<WiFiDriver>(logger);
         radio_  = driver_->CreateRadio(handle_);
 
-        // Configure 20 MHz + SGI + STBC (même flux simultané sur les 2 antennes)
-        radio_->SetTxMode(devourer::parse_tx_mode_str("MCS0/20/SGI/STBC"));
+        // 1. InitWrite EN PREMIER, puis SetTxMode EN SECOND (20 MHz + SGI + STBC 2 antennes)
         radio_->InitWrite(SelectedChannel{CHAN_5G, 0, CHANNEL_WIDTH_20});
+        radio_->SetTxMode(devourer::parse_tx_mode_str("MCS0/20/SGI/STBC"));
 
-        // Pompe d'événements libusb indispensable pour les transferts TX/RX asynchrones
         usb_thread_ = std::thread([this]() {
             while (!usb_stop_) {
                 struct timeval tv{0, 100000};
@@ -139,7 +139,7 @@ public:
         buf.insert(buf.end(), ptr, ptr + len);
 
         std::lock_guard<std::mutex> lk(tx_mtx_);
-        radio_->send_packet(buf.data(), buf.size());
+        if (radio_->send_packet(buf.data(), buf.size())) tx_ok_cnt++;
     }
 
     void switch_channel(uint8_t new_chan) {
@@ -192,16 +192,14 @@ private:
 
         size_t fcs_len = pkt.RxAtrib.fcs_present ? 4 : 0;
         if (pkt.Data.size() <= 25 + fcs_len) return;
-
-        // Vérification Source MAC (offset 10 dans 802.11 = offset 20 dans TX_HEADER, identique à txdemo)
         if (std::memcmp(pkt.Data.data() + 10, TX_HEADER.data() + 20, 6) != 0) return;
+
         uint8_t raw_rssi = std::max(*pkt.RxAtrib.rssi, *(pkt.RxAtrib.rssi + 1));
         last_rssi  = static_cast<int8_t>(static_cast<int>(raw_rssi) - 100);
         last_snr   = std::max(*pkt.RxAtrib.snr, *(pkt.RxAtrib.snr + 1));
-
         last_rx_ms = now_ms();
 
-	uint8_t type = *(pkt.Data.data() + 24);
+        uint8_t type = *(pkt.Data.data() + 24);
         size_t payload_len = pkt.Data.size() - 25 - fcs_len;
         const uint8_t* payload = pkt.Data.data() + 25;
 
@@ -229,7 +227,7 @@ private:
     std::thread rx_thread_;
 };
 int main(int argc, char** argv) {
-    bool is_master     = (argc > 1 && std::string(argv[1]) == "--master");
+    bool is_master     = (argc > 1 && std::string(*(argv + 1)) == "--master");
     const char* tun_ip = is_master ? "10.0.0.1/24" : "10.0.0.2/24";
 
     int tun_fd = setup_tun("tun0", tun_ip);
@@ -290,11 +288,11 @@ int main(int argc, char** argv) {
             last_print_ms = now;
             const char* state = link_up ? "OK   " : "PERTE";
             std::fprintf(console_out,
-                "\r[%s] CH:%3d | Local RSSI:%4ddBm SNR:%2ddB | Peer RSSI:%4ddBm SNR:%2ddB | RX_RAW:%u   ",
+                "\r[%s] CH:%3d | Local RSSI:%4ddBm SNR:%2ddB | Peer RSSI:%4ddBm SNR:%2ddB | TX:%u RX:%u   ",
                 state, engine.current_chan.load(),
                 engine.last_rssi.load(), engine.last_snr.load(),
                 engine.remote_rssi.load(), engine.remote_snr.load(),
-                engine.rx_raw_cnt.load());
+                engine.tx_ok_cnt.load(), engine.rx_raw_cnt.load());
             std::fflush(console_out);
         }
 
