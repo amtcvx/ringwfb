@@ -29,6 +29,7 @@ ssh pprz@10.0.0.2
 #include <mutex>
 #include <string>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -47,14 +48,14 @@ const std::vector<uint8_t> SCAN_LIST = {
 
 enum PktType : uint8_t { PKT_HEARTBEAT = 0x01, PKT_IP_TUNNEL = 0x02 };
 
-// 10 octets Radiotap (TX_FLAGS rate-less) + 24 octets 802.11 Probe-Req (identique à txdemo)
+// 10 octets Radiotap (TX_FLAGS rate-less) + 24 octets 802.11 Probe-Req
 constexpr std::array<uint8_t, 34> TX_HEADER = {
-    0x00, 0x00, 0x0a, 0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x00, // Radiotap TX_FLAGS
-    0x40, 0x00, 0x00, 0x00,                                     // FC: Mgmt/Probe-Req
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff,                         // Addr1: Broadcast
-    0x57, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr2: SA
-    0x57, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr3: BSSID
-    0x80, 0x00                                                  // Seq Ctrl
+    0x00, 0x00, 0x0a, 0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x00,
+    0x40, 0x00, 0x00, 0x00,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x57, 0x42, 0x75, 0x05, 0xd6, 0x00,
+    0x57, 0x42, 0x75, 0x05, 0xd6, 0x00,
+    0x80, 0x00
 };
 
 #pragma pack(push, 1)
@@ -75,10 +76,47 @@ static int setup_tun(const char* name, const char* cidr) {
     ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
     std::strncpy(ifr.ifr_name, name, IFNAMSIZ);
     if (ioctl(fd, TUNSETIFF, &ifr) < 0) { close(fd); return -1; }
-    std::string cmd = "ip addr add " + std::string(cidr) + " dev " + name +
-                      " && ip link set dev " + name + " mtu 1400 up";
+
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock >= 0) {
+        ifr.ifr_mtu = 1280;
+        ioctl(sock, SIOCSIFMTU, &ifr);
+        close(sock);
+    }
+    std::string cmd = "ip addr add " + std::string(cidr) + " dev " + name + " && ip link set dev " + name + " up";
     std::system(cmd.c_str());
     return fd;
+}
+
+static void clamp_tcp_mss(uint8_t* ip, size_t len, uint16_t max_mss) {
+    if (len < 40 || ((*ip >> 4) != 4) || (*(ip + 9) != 6)) return;
+    size_t ihl = (*ip & 0x0F) * 4;
+    if (len < ihl + 20 || ((*(ip + ihl + 13) & 0x02) == 0)) return;
+    size_t tcp_hdr_len = ((*(ip + ihl + 12) >> 4) & 0x0F) * 4;
+    size_t opt_end = std::min(len, ihl + tcp_hdr_len);
+
+    for (size_t i = ihl + 20; i + 4 <= opt_end; ) {
+        uint8_t kind = *(ip + i);
+        if (kind == 0) break;
+        if (kind == 1) { i++; continue; }
+        uint8_t opt_len = *(ip + i + 1);
+        if (opt_len < 2 || i + opt_len > opt_end) break;
+        if (kind == 2 && opt_len == 4) {
+            uint16_t cur_mss = (*(ip + i + 2) << 8) | *(ip + i + 3);
+            if (cur_mss > max_mss) {
+                *(ip + i + 2) = max_mss >> 8;
+                *(ip + i + 3) = max_mss & 0xFF;
+                uint16_t csum = (*(ip + ihl + 16) << 8) | *(ip + ihl + 17);
+                uint32_t sum = (~csum & 0xFFFF) + (~cur_mss & 0xFFFF) + max_mss;
+                sum = (sum & 0xFFFF) + (sum >> 16);
+                csum = ~(sum + (sum >> 16));
+                *(ip + ihl + 16) = csum >> 8;
+                *(ip + ihl + 17) = csum & 0xFF;
+            }
+            break;
+        }
+        i += opt_len;
+    }
 }
 class RadioEngine {
 public:
@@ -93,10 +131,7 @@ public:
 
     ~RadioEngine() {
         usb_stop_ = true;
-        if (radio_) {
-            radio_->StopRxLoop();
-            radio_->Stop();
-        }
+        if (radio_) { radio_->StopRxLoop(); radio_->Stop(); }
         if (rx_thread_.joinable()) rx_thread_.join();
         if (usb_thread_.joinable()) usb_thread_.join();
     }
@@ -111,7 +146,6 @@ public:
         libusb_init(&ctx_);
         handle_ = libusb_open_device_with_vid_pid(ctx_, USB_VID, USB_PID);
         if (!handle_) return false;
-
         if (devourer::claim_interface_reset_reopen(ctx_, handle_, logger, true, usb_lock_) != 0)
             return false;
 
@@ -119,7 +153,6 @@ public:
         radio_  = driver_->CreateRadio(handle_, nullptr, usb_lock_);
         if (!radio_) return false;
 
-        // Mode validé par txdemo (20 MHz + SGI, 1SS = même flux sur 2 antennes par CDD)
         radio_->SetTxMode(devourer::parse_tx_mode_str("MCS0/20/SGI"));
         radio_->InitWrite(SelectedChannel{CHAN_5G, 0, CHANNEL_WIDTH_20});
 
@@ -129,11 +162,9 @@ public:
                 libusb_handle_events_timeout_completed(ctx_, &tv, nullptr);
             }
         });
-
         rx_thread_ = std::thread([this]() {
             radio_->StartRxLoop([this](const Packet& pkt) { on_rx(pkt); });
         });
-
         return true;
     }
 
@@ -168,10 +199,7 @@ public:
         for (uint8_t ch : SCAN_LIST) {
             if (ch == saved_chan) continue;
             uint8_t band = (ch > 14) ? 5 : 2;
-            {
-                std::lock_guard<std::mutex> lk(tx_mtx_);
-                radio_->FastRetune(ch);
-            }
+            { std::lock_guard<std::mutex> lk(tx_mtx_); radio_->FastRetune(ch); }
             std::this_thread::sleep_for(std::chrono::milliseconds((band != prev_band) ? 15 : 6));
             prev_band = band;
 
@@ -182,11 +210,7 @@ public:
             int score = -noise + ((band == 5) ? 10 : 0);
             if (score > best_score) { best_score = score; best_chan = ch; }
         }
-
-        {
-            std::lock_guard<std::mutex> lk(tx_mtx_);
-            radio_->FastRetune(saved_chan);
-        }
+        { std::lock_guard<std::mutex> lk(tx_mtx_); radio_->FastRetune(saved_chan); }
         return best_chan;
     }
 
@@ -202,14 +226,14 @@ private:
 
         const uint8_t* begin = pkt.Data.data();
         const uint8_t* end   = begin + pkt.Data.size();
-        const std::array<uint8_t, 4> sig = {0x31, 0x54, 0x42, 0x48}; // HB_MAGIC LE
-
+        const std::array<uint8_t, 4> sig = {0x31, 0x54, 0x42, 0x48};
         auto it = std::search(begin, end, sig.begin(), sig.end());
         if (it == end || it == begin) return;
 
         uint8_t raw_rssi = std::max(*pkt.RxAtrib.rssi, *(pkt.RxAtrib.rssi + 1));
+        int8_t pkt_snr   = std::max(*pkt.RxAtrib.snr, *(pkt.RxAtrib.snr + 1));
         last_rssi  = static_cast<int8_t>(static_cast<int>(raw_rssi) - 100);
-        last_snr   = std::max(*pkt.RxAtrib.snr, *(pkt.RxAtrib.snr + 1));
+        last_snr   = (last_snr == 0) ? pkt_snr : static_cast<int8_t>((last_snr * 7 + pkt_snr) / 8);
         last_rx_ms = now_ms();
 
         uint8_t type = *(it - 1);
@@ -263,28 +287,34 @@ int main(int argc, char** argv) {
         std::array<uint8_t, 1600> ip_buf{};
         while (running) {
             ssize_t n = read(tun_fd, ip_buf.data(), ip_buf.size());
-            if (n > 0) engine.send_frame(PKT_IP_TUNNEL, ip_buf.data(), n);
+            if (n > 0) {
+                clamp_tcp_mss(ip_buf.data(), static_cast<size_t>(n), 1200);
+                engine.send_frame(PKT_IP_TUNNEL, ip_buf.data(), n);
+            }
         }
     });
 
     uint32_t seq = 0;
     uint8_t target_chan = CHAN_5G;
-    int announce_cnt = 0;
+    int announce_cnt = 0, low_snr_cnt = 0;
     int64_t last_print_ms = 0;
 
     while (running) {
         int64_t now     = RadioEngine::now_ms();
         int64_t silence = (engine.last_rx_ms > 0) ? (now - engine.last_rx_ms) : 999999;
-        bool link_up    = (silence < 300);
+        bool link_up    = (silence < 600);
 
-        // Maître et Esclave restent verrouillés sur CH:149 au démarrage ;
-        // le micro-scan 29 canaux s'active dès que le lien est établi si SNR < 11 dB.
         if (is_master) {
             if (announce_cnt > 0) {
                 if (--announce_cnt == 0) engine.switch_channel(target_chan);
             } else if (link_up && engine.last_snr < 11) {
-                target_chan  = engine.micro_scan();
-                announce_cnt = 4;
+                if (++low_snr_cnt >= 10) { // Attend 250 ms de SNR faible avant de scanner
+                    low_snr_cnt  = 0;
+                    target_chan  = engine.micro_scan();
+                    announce_cnt = 4;
+                }
+            } else {
+                low_snr_cnt = 0;
             }
         }
 
