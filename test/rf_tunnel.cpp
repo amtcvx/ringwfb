@@ -1,4 +1,6 @@
 /*
+DEVOURER_VID=0b05 DEVOURER_PID=17d2 DEVOURER_CHANNEL=149 sudo -E ./build/rxdemo
+DEVOURER_VID=0b05 DEVOURER_PID=17d2 DEVOURER_CHANNEL=149 DEVOURER_TX_RATE=MCS0/20 sudo -E ./build/txdemo
 
 g++ -std=c++20 -O2 rf_tunnel.cpp -I../devourer/src -L../devourer/build -ldevourer -lusb-1.0 -lpthread -o rf_tunnel
 
