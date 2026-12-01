@@ -1,6 +1,4 @@
 /*
-DEVOURER_VID=0b05 DEVOURER_PID=17d2 DEVOURER_CHANNEL=149 sudo -E ./build/rxdemo
-DEVOURER_VID=0b05 DEVOURER_PID=17d2 DEVOURER_CHANNEL=149 DEVOURER_TX_RATE=MCS0/20 sudo -E ./build/txdemo
 
 g++ -std=c++20 -O2 rf_tunnel.cpp -I../devourer/src -L../devourer/build -ldevourer -lusb-1.0 -lpthread -o rf_tunnel
 
@@ -14,6 +12,7 @@ ssh pprz@10.0.0.2
 #include "WiFiDriver.h"
 #include "RxPacket.h"
 #include "RadiotapBuilder.h"
+#include "UsbOpen.h"
 #include <libusb-1.0/libusb.h>
 #include <algorithm>
 #include <array>
@@ -38,7 +37,7 @@ constexpr uint16_t USB_VID  = 0x0b05;
 constexpr uint16_t USB_PID  = 0x17d2;
 constexpr uint8_t  CHAN_5G  = 149;        // Canal nominal 5 GHz
 constexpr uint8_t  CHAN_2G  = 6;          // Canal de secours / RDV 2.4 GHz
-constexpr uint32_t HB_MAGIC = 0x48425431; // "HBT1" (0x31, 0x54, 0x42, 0x48 en LE)
+constexpr uint32_t HB_MAGIC = 0x48425431; // "HBT1"
 
 const std::vector<uint8_t> SCAN_LIST = {
     149, 153, 157, 161, 165, 36, 40, 44, 48, 52, 56, 60, 64,
@@ -48,13 +47,13 @@ const std::vector<uint8_t> SCAN_LIST = {
 
 enum PktType : uint8_t { PKT_HEARTBEAT = 0x01, PKT_IP_TUNNEL = 0x02 };
 
-// 10 octets Radiotap (TX_FLAGS rate-less) + 24 octets 802.11 Probe-Req (MAC Unicast)
+// 10 octets Radiotap (TX_FLAGS rate-less) + 24 octets 802.11 Probe-Req (identique à txdemo)
 constexpr std::array<uint8_t, 34> TX_HEADER = {
     0x00, 0x00, 0x0a, 0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x00, // Radiotap TX_FLAGS
     0x40, 0x00, 0x00, 0x00,                                     // FC: Mgmt/Probe-Req
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff,                         // Addr1: Broadcast
-    0x02, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr2: SA Unicast
-    0x02, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr3: BSSID Unicast
+    0x57, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr2: SA (identique à txdemo)
+    0x57, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr3: BSSID
     0x80, 0x00                                                  // Seq Ctrl
 };
 
@@ -94,7 +93,10 @@ public:
 
     ~RadioEngine() {
         usb_stop_ = true;
-        if (radio_) radio_->StopRxLoop();
+        if (radio_) {
+            radio_->StopRxLoop();
+            radio_->Stop();
+        }
         if (rx_thread_.joinable()) rx_thread_.join();
         if (usb_thread_.joinable()) usb_thread_.join();
     }
@@ -103,24 +105,23 @@ public:
         tun_fd_ = tun_fd;
         setenv("DEVOURER_RX_NOISE_FLOOR", "1", 1);
 
-        libusb_init(&ctx_);
-        handle_ = libusb_open_device_with_vid_pid(ctx_, USB_VID, USB_PID);
-        if (!handle_) return false;
-        if (libusb_kernel_driver_active(handle_, 0) == 1)
-            libusb_detach_kernel_driver(handle_, 0);
-        libusb_claim_interface(handle_, 0);
-        libusb_reset_device(handle_); // Réinitialisation USB propre (comme txdemo)
-
         auto logger = std::make_shared<Logger>();
         logger->set_level(Logger::Level::Error);
 
+        libusb_init(&ctx_);
+        handle_ = libusb_open_device_with_vid_pid(ctx_, USB_VID, USB_PID);
+        if (!handle_) return false;
+
+        // Ouverture + Reset + Réouverture propre identique à txdemo / rxdemo
+        if (devourer::claim_interface_reset_reopen(ctx_, handle_, logger, true, usb_lock_) != 0)
+            return false;
+
         driver_ = std::make_unique<WiFiDriver>(logger);
-        radio_  = driver_->CreateRadio(handle_);
+        radio_  = driver_->CreateRadio(handle_, nullptr, usb_lock_);
+        if (!radio_) return false;
 
         radio_->InitWrite(SelectedChannel{CHAN_5G, 0, CHANNEL_WIDTH_20});
-        auto tx_mode = devourer::parse_tx_mode_str("MCS0/20/SGI");
-        tx_mode.stbc = 1; // Même flux simultané sur les 2 antennes
-        radio_->SetTxMode(tx_mode);
+        radio_->SetTxMode(devourer::parse_tx_mode_str("MCS0/20/SGI/STBC"));
 
         usb_thread_ = std::thread([this]() {
             while (!usb_stop_) {
@@ -230,6 +231,7 @@ private:
     std::atomic<bool> usb_stop_{false};
     libusb_context* ctx_{nullptr};
     libusb_device_handle* handle_{nullptr};
+    std::shared_ptr<devourer::UsbDeviceLock> usb_lock_;
     std::unique_ptr<WiFiDriver> driver_;
     std::shared_ptr<IRadio> radio_;
     std::mutex tx_mtx_;
