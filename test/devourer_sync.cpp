@@ -1,7 +1,14 @@
-// Compilation : g++ -std=c++20 -O2 devourer_sync.cpp -I/chemin/devourer/src -L/chemin/devourer/build -ldevourer -lusb-1.0 -lpthread -o devourer_sync
-// Lancement   : sudo ./devourer_sync --master   (Station au sol)
-//               sudo ./devourer_sync --slave    (Drone / Caméra)
+/*
+ *
+g++ -std=c++20 -O2 devourer_sync.cpp -I../devourer/src -L../devourer/build -ldevourer -lusb-1.0 -lpthread -o devourer_sync
 
+Station au sol
+./devourer_sync --master
+
+Drone / Caméra)
+./devourer_sync --slave
+
+*/
 #include <array>
 #include <cstdint>
 #include <cstring>
