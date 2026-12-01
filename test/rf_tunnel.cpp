@@ -192,14 +192,16 @@ private:
 
         size_t fcs_len = pkt.RxAtrib.fcs_present ? 4 : 0;
         if (pkt.Data.size() <= 25 + fcs_len) return;
-        if (std::memcmp(pkt.Data.data() + 16, TX_HEADER.data() + 26, 6) != 0) return;
 
-        uint8_t raw_rssi = std::max(pkt.RxAtrib.rssi[0], pkt.RxAtrib.rssi[1]);
+        // Vérification Source MAC (offset 10 dans 802.11 = offset 20 dans TX_HEADER, identique à txdemo)
+        if (std::memcmp(pkt.Data.data() + 10, TX_HEADER.data() + 20, 6) != 0) return;
+        uint8_t raw_rssi = std::max(*pkt.RxAtrib.rssi, *(pkt.RxAtrib.rssi + 1));
         last_rssi  = static_cast<int8_t>(static_cast<int>(raw_rssi) - 100);
-        last_snr   = std::max(pkt.RxAtrib.snr[0], pkt.RxAtrib.snr[1]);
+        last_snr   = std::max(*pkt.RxAtrib.snr, *(pkt.RxAtrib.snr + 1));
+
         last_rx_ms = now_ms();
 
-        uint8_t type = pkt.Data[24];
+	uint8_t type = *(pkt.Data.data() + 24);
         size_t payload_len = pkt.Data.size() - 25 - fcs_len;
         const uint8_t* payload = pkt.Data.data() + 25;
 
