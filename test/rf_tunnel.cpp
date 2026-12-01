@@ -52,7 +52,7 @@ constexpr std::array<uint8_t, 34> TX_HEADER = {
     0x00, 0x00, 0x0a, 0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x00, // Radiotap TX_FLAGS
     0x40, 0x00, 0x00, 0x00,                                     // FC: Mgmt/Probe-Req
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff,                         // Addr1: Broadcast
-    0x57, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr2: SA (identique à txdemo)
+    0x57, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr2: SA
     0x57, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr3: BSSID
     0x80, 0x00                                                  // Seq Ctrl
 };
@@ -112,7 +112,6 @@ public:
         handle_ = libusb_open_device_with_vid_pid(ctx_, USB_VID, USB_PID);
         if (!handle_) return false;
 
-        // Ouverture + Reset + Réouverture propre identique à txdemo / rxdemo
         if (devourer::claim_interface_reset_reopen(ctx_, handle_, logger, true, usb_lock_) != 0)
             return false;
 
@@ -120,9 +119,9 @@ public:
         radio_  = driver_->CreateRadio(handle_, nullptr, usb_lock_);
         if (!radio_) return false;
 
-        // 1. SetTxMode AVANT InitWrite (identique à examples/tx/main.cpp)
+        // 1. SetTxMode AVANT InitWrite (20 MHz + SGI + STBC 2 antennes)
         auto mode = devourer::parse_tx_mode_str("MCS0/20/SGI");
-        mode.stbc = 1; // Active STBC sur les 2 antennes
+        mode.stbc = 1;
         radio_->SetTxMode(mode);
 
         // 2. InitWrite EN SECOND
@@ -275,7 +274,7 @@ int main(int argc, char** argv) {
     uint32_t seq = 0;
     uint8_t target_chan = CHAN_5G;
     int announce_cnt = 0;
-    int64_t last_print_ms = 0, last_rdv_ms = 0;
+    int64_t last_print_ms = 0;
 
     while (running) {
         int64_t now     = RadioEngine::now_ms();
@@ -286,15 +285,17 @@ int main(int argc, char** argv) {
             if (announce_cnt > 0) {
                 if (--announce_cnt == 0) engine.switch_channel(target_chan);
             } else if (!link_up) {
-                target_chan = CHAN_5G;
+                // Cycle 6 s : 4000 ms sur CH:149 (5 GHz) + 2000 ms sur CH:6 (2.4 GHz)
+                target_chan = ((now % 6000) < 4000) ? CHAN_5G : CHAN_2G;
                 engine.switch_channel(target_chan);
             } else if (engine.last_snr < 11) {
                 target_chan  = engine.micro_scan();
                 announce_cnt = 4;
             }
-        } else if (!link_up && (now - last_rdv_ms) >= 500) {
-            last_rdv_ms = now;
-            engine.switch_channel((engine.current_chan == CHAN_5G) ? CHAN_2G : CHAN_5G);
+        } else if (!link_up) {
+            // Cycle 2.5 s : 2000 ms sur CH:149 (5 GHz) + 500 ms sur CH:6 (2.4 GHz)
+            uint8_t want_ch = ((now % 2500) < 2000) ? CHAN_5G : CHAN_2G;
+            engine.switch_channel(want_ch);
         }
 
         HeartbeatMsg hb{HB_MAGIC, seq++, engine.current_chan.load(), target_chan,
