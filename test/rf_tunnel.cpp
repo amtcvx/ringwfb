@@ -10,6 +10,7 @@ ssh pprz@10.0.0.2
 
 */
 #include "WiFiDriver.h"
+#include "IRtlRadio.h"
 #include "RxPacket.h"
 #include "RadiotapBuilder.h"
 #include "UsbOpen.h"
@@ -153,6 +154,11 @@ public:
         radio_->SetTxMode(devourer::parse_tx_mode_str("MCS0/20/SGI"));
         radio_->InitWrite(SelectedChannel{CHAN_5G, 0, CHANNEL_WIDTH_20});
 
+        // Désactive le blocage CCA (Carrier Sense) pour émettre même sous brouillage
+        if (auto* rtl = dynamic_cast<IRtlRadio*>(radio_.get())) {
+            rtl->SetCcaGates(true, true);
+        }
+
         usb_thread_ = std::thread([this]() {
             while (!usb_stop_) {
                 struct timeval tv{0, 100000};
@@ -208,9 +214,8 @@ private:
         if (it == end || it == begin) return;
 
         uint8_t raw_rssi = std::max(*pkt.RxAtrib.rssi, *(pkt.RxAtrib.rssi + 1));
-        int8_t pkt_snr   = std::max(*pkt.RxAtrib.snr, *(pkt.RxAtrib.snr + 1));
         last_rssi  = static_cast<int8_t>(static_cast<int>(raw_rssi) - 100);
-        last_snr   = (last_snr == 0) ? pkt_snr : static_cast<int8_t>((last_snr * 3 + pkt_snr) / 4);
+        last_snr   = std::max(*pkt.RxAtrib.snr, *(pkt.RxAtrib.snr + 1)); // Mesure instantanée
         last_rx_ms = now_ms();
 
         uint8_t type = *(it - 1);
@@ -281,21 +286,21 @@ int main(int argc, char** argv) {
     while (running) {
         int64_t now     = RadioEngine::now_ms();
         int64_t silence = (engine.last_rx_ms > 0) ? (now - engine.last_rx_ms) : 999999;
-        bool link_up    = (silence < 350);
+        bool link_up    = (silence < 180);
         bool jammed     = !link_up || !engine.remote_link_ok ||
-                          (engine.last_snr < 14) || (engine.remote_snr < 14);
+                          (engine.last_snr < 15) || (engine.remote_snr < 15);
 
         if (is_master) {
             if (announce_cnt > 0) {
                 if (--announce_cnt == 0) engine.switch_channel(target_chan);
-            } else if (engine.last_rx_ms > 0 && jammed && (now - last_hop_ms) >= 500) {
+            } else if (engine.last_rx_ms > 0 && jammed && (now - last_hop_ms) >= 250) {
                 last_hop_ms = now;
                 uint8_t next_ch = SAFE_CHANS.at(++safe_idx % SAFE_CHANS.size());
                 if (next_ch == engine.current_chan) next_ch = SAFE_CHANS.at(++safe_idx % SAFE_CHANS.size());
                 target_chan = next_ch;
 
                 if (link_up) {
-                    announce_cnt = 3;
+                    announce_cnt = 2; // Préavis 50 ms grâce au CCA désactivé
                 } else {
                     engine.switch_channel(target_chan);
                 }
@@ -304,7 +309,7 @@ int main(int argc, char** argv) {
             uint8_t req = engine.requested_chan.load();
             if (link_up && req != engine.current_chan) {
                 engine.switch_channel(req);
-            } else if (!link_up && engine.last_rx_ms > 0 && (now - last_hop_ms) >= 400) {
+            } else if (!link_up && engine.last_rx_ms > 0 && (now - last_hop_ms) >= 250) {
                 last_hop_ms = now;
                 uint8_t next_ch = SAFE_CHANS.at(++safe_idx % SAFE_CHANS.size());
                 if (next_ch == engine.current_chan) next_ch = SAFE_CHANS.at(++safe_idx % SAFE_CHANS.size());
