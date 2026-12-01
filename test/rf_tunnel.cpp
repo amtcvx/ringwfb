@@ -11,8 +11,8 @@ ssh pprz@10.0.0.2
 */
 #include "WiFiDriver.h"
 #include "RxPacket.h"
+#include "RadiotapBuilder.h"
 #include <libusb-1.0/libusb.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -38,7 +38,6 @@ constexpr uint8_t  CHAN_5G  = 149;        // Canal nominal 5 GHz
 constexpr uint8_t  CHAN_2G  = 6;          // Canal de secours / RDV 2.4 GHz
 constexpr uint32_t HB_MAGIC = 0x48425431; // "HBT1"
 
-// 25 canaux 5 GHz (UNII-1 à UNII-3) + 4 canaux 2.4 GHz
 const std::vector<uint8_t> SCAN_LIST = {
     149, 153, 157, 161, 165, 36, 40, 44, 48, 52, 56, 60, 64,
     100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
@@ -47,15 +46,14 @@ const std::vector<uint8_t> SCAN_LIST = {
 
 enum PktType : uint8_t { PKT_HEARTBEAT = 0x01, PKT_IP_TUNNEL = 0x02 };
 
-// 11 octets Radiotap (20MHz + SGI + STBC 2 antennes) + 24 octets 802.11 Data (IBSS/Ad-Hoc)
-constexpr std::array<uint8_t, 35> TX_HEADER = {
-    0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x08, 0x00,
-    0x27, 0x24, 0x00, // known=0x27, flags=SGI|STBC|20MHz, mcs=0 (index 10)
-    0x08, 0x00, 0x00, 0x00, // Frame Control = Data (0x08, 0x00)
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // Addr1 : Dst MAC (Broadcast)
-    0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, // Addr2 : Src MAC
-    0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, // Addr3 : BSSID de filtrage (offset 16 dans 802.11)
-    0x00, 0x00
+// 10 octets Radiotap (TX_FLAGS rate-less) + 24 octets 802.11 Probe-Req (identique à txdemo)
+constexpr std::array<uint8_t, 34> TX_HEADER = {
+    0x00, 0x00, 0x0a, 0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x00, // Radiotap TX_FLAGS
+    0x40, 0x00, 0x00, 0x00,                                     // FC: Mgmt/Probe-Req
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff,                         // Addr1: Broadcast
+    0x57, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr2: SA
+    0x57, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr3: BSSID (offset 16 dans 802.11)
+    0x80, 0x00                                                  // Seq Ctrl
 };
 
 #pragma pack(push, 1)
@@ -92,7 +90,10 @@ public:
     std::atomic<uint32_t> rx_raw_cnt{0};
 
     ~RadioEngine() {
-        if (rx_thread_.joinable()) rx_thread_.detach();
+        usb_stop_ = true;
+        if (radio_) radio_->StopRxLoop();
+        if (rx_thread_.joinable()) rx_thread_.join();
+        if (usb_thread_.joinable()) usb_thread_.join();
     }
 
     bool init(int tun_fd) {
@@ -107,25 +108,32 @@ public:
         libusb_claim_interface(handle_, 0);
 
         auto logger = std::make_shared<Logger>();
-        logger->set_level(Logger::Level::Warn);
+        logger->set_level(Logger::Level::Error);
 
         driver_ = std::make_unique<WiFiDriver>(logger);
         radio_  = driver_->CreateRadio(handle_);
 
-        SelectedChannel cfg{CHAN_5G, 0, CHANNEL_WIDTH_20};
-        radio_->InitWrite(cfg);
+        // Configure 20 MHz + SGI + STBC (même flux simultané sur les 2 antennes)
+        radio_->SetTxMode(devourer::parse_tx_mode_str("MCS0/20/SGI/STBC"));
+        radio_->InitWrite(SelectedChannel{CHAN_5G, 0, CHANNEL_WIDTH_20});
+
+        // Pompe d'événements libusb indispensable pour les transferts TX/RX asynchrones
+        usb_thread_ = std::thread([this]() {
+            while (!usb_stop_) {
+                struct timeval tv{0, 100000};
+                libusb_handle_events_timeout_completed(ctx_, &tv, nullptr);
+            }
+        });
 
         rx_thread_ = std::thread([this]() {
             radio_->StartRxLoop([this](const Packet& pkt) { on_rx(pkt); });
         });
 
-        last_rx_ms = 0; // Démarre en état non-synchronisé
         return true;
     }
 
-    void send_frame(PktType type, const void* data, size_t len, uint8_t mcs) {
+    void send_frame(PktType type, const void* data, size_t len) {
         std::vector<uint8_t> buf(TX_HEADER.begin(), TX_HEADER.end());
-        buf.at(10) = (mcs > 7) ? 7 : mcs; // 1SS forcé -> même flux sur 2 antennes
         buf.push_back(static_cast<uint8_t>(type));
         const auto* ptr = static_cast<const uint8_t*>(data);
         buf.insert(buf.end(), ptr, ptr + len);
@@ -169,7 +177,6 @@ public:
             std::lock_guard<std::mutex> lk(tx_mtx_);
             radio_->FastRetune(saved_chan);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
         return best_chan;
     }
 
@@ -180,12 +187,12 @@ public:
 
 private:
     void on_rx(const Packet& pkt) {
-        rx_raw_cnt++;
         if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX || pkt.RxAtrib.crc_err) return;
+        rx_raw_cnt++;
 
         size_t fcs_len = pkt.RxAtrib.fcs_present ? 4 : 0;
         if (pkt.Data.size() <= 25 + fcs_len) return;
-        if (std::memcmp(pkt.Data.data() + 16, TX_HEADER.data() + 27, 6) != 0) return;
+        if (std::memcmp(pkt.Data.data() + 16, TX_HEADER.data() + 26, 6) != 0) return;
 
         uint8_t raw_rssi = std::max(pkt.RxAtrib.rssi[0], pkt.RxAtrib.rssi[1]);
         last_rssi  = static_cast<int8_t>(static_cast<int>(raw_rssi) - 100);
@@ -210,11 +217,13 @@ private:
     }
 
     int tun_fd_{-1};
+    std::atomic<bool> usb_stop_{false};
     libusb_context* ctx_{nullptr};
     libusb_device_handle* handle_{nullptr};
     std::unique_ptr<WiFiDriver> driver_;
     std::shared_ptr<IRadio> radio_;
     std::mutex tx_mtx_;
+    std::thread usb_thread_;
     std::thread rx_thread_;
 };
 int main(int argc, char** argv) {
@@ -227,7 +236,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Sauvegarde du terminal et redirection de stdout (logs JSON devourer) vers /dev/null
     int console_fd    = dup(STDOUT_FILENO);
     FILE* console_out = fdopen(console_fd, "w");
     std::freopen("/dev/null", "w", stdout);
@@ -243,10 +251,7 @@ int main(int argc, char** argv) {
         std::array<uint8_t, 1600> ip_buf{};
         while (running) {
             ssize_t n = read(tun_fd, ip_buf.data(), ip_buf.size());
-            if (n > 0) {
-                uint8_t mcs = (engine.last_snr < 12) ? 0 : 3;
-                engine.send_frame(PKT_IP_TUNNEL, ip_buf.data(), n, mcs);
-            }
+            if (n > 0) engine.send_frame(PKT_IP_TUNNEL, ip_buf.data(), n);
         }
     });
 
@@ -264,23 +269,20 @@ int main(int argc, char** argv) {
             if (announce_cnt > 0) {
                 if (--announce_cnt == 0) engine.switch_channel(target_chan);
             } else if (!link_up) {
-                // Reste fixe sur CHAN_5G (149) tant que l'esclave n'est pas accroché
                 target_chan = CHAN_5G;
                 engine.switch_channel(target_chan);
             } else if (engine.last_snr < 11) {
-                // Lien établi mais dégradé : lance le micro-scan sur les 29 canaux
                 target_chan  = engine.micro_scan();
                 announce_cnt = 4;
             }
         } else if (!link_up && (now - last_rdv_ms) >= 500) {
-            // L'esclave alterne toutes les 500 ms entre 5 GHz (149) et 2.4 GHz (6)
             last_rdv_ms = now;
             engine.switch_channel((engine.current_chan == CHAN_5G) ? CHAN_2G : CHAN_5G);
         }
 
         HeartbeatMsg hb{HB_MAGIC, seq++, engine.current_chan.load(), target_chan,
                         engine.last_rssi.load(), engine.last_snr.load()};
-        engine.send_frame(PKT_HEARTBEAT, &hb, sizeof(hb), 0);
+        engine.send_frame(PKT_HEARTBEAT, &hb, sizeof(hb));
 
         if (now - last_print_ms >= 1000) {
             last_print_ms = now;
