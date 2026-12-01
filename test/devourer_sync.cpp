@@ -38,10 +38,8 @@ ssh pprz@10.0.0.2
 
 constexpr uint16_t USB_VID_ASUS     = 0x0b05;
 constexpr uint16_t USB_PID_USB_AC56 = 0x17d2;
-constexpr uint8_t  RESCUE_CH        = 6;    // Repli 2.4 GHz Ch 6 (20 MHz)
-constexpr uint32_t FAILSAFE_MS      = 150;
 constexpr uint8_t  PKT_TYPE_SYNC    = 0x01; // Trame de synchronisation canal
-constexpr uint8_t  PKT_TYPE_IP      = 0x02; // Paquet IP (SSH, etc.)
+constexpr uint8_t  PKT_TYPE_IP      = 0x02; // Paquet IP (SSH) ou Heartbeat (32 octets)
 
 // Signature MAC unique de votre liaison (BSSID local)
 constexpr std::array<uint8_t, 6> LINK_BSSID = {0x02, 0xDE, 0xAD, 0xBE, 0xEF, 0x01};
@@ -66,12 +64,16 @@ public:
     }
     void injectRssiSnr(uint8_t ch, int8_t rssi, int8_t snr, bool ok) {
         for (auto& e : table_) {
-            if (e.ch != ch) continue;
-            if (!ok || snr < 10) e.score = std::max(0.0f, e.score - 15.0f);
-            else {
-                float q = std::clamp((snr - 6.0f) * 4.0f, 0.0f, 100.0f);
-                if (e.is_5g && rssi < -84) q -= 20.0f;
-                e.score = 0.7f * e.score + 0.3f * q;
+            if (e.ch == ch) {
+                if (!ok || snr < 12) {
+                    e.score = std::max(0.0f, e.score - 35.0f);
+                } else {
+                    float q = std::clamp((snr - 6.0f) * 4.0f, 0.0f, 100.0f);
+                    if (e.is_5g && rssi < -84) q -= 20.0f;
+                    e.score = 0.7f * e.score + 0.3f * q;
+                }
+            } else {
+                e.score = std::min(e.is_5g ? 80.0f : 65.0f, e.score + 0.5f);
             }
         }
     }
@@ -115,8 +117,8 @@ static void sendRadiotapFrame(IRadio* dev, bool is_master, uint8_t mcs, const vo
         0x07, 0x04, mcs, 0x00, 0x00
     };
     std::array<uint8_t, 24> hdr80211{};
-    hdr80211.at(0) = 0x08;
-    hdr80211.at(1) = 0x01;
+    hdr80211.at(0) = 0x08; // Data frame
+    hdr80211.at(1) = 0x00; // IBSS / Ad-Hoc (ToDS=0, FromDS=0)
     std::memcpy(hdr80211.data() + 4, LINK_BSSID.data(), 6);
     hdr80211.at(9) = is_master ? 0x02 : 0x01;
     std::memcpy(hdr80211.data() + 10, LINK_BSSID.data(), 6);
@@ -132,7 +134,7 @@ static void sendRadiotapFrame(IRadio* dev, bool is_master, uint8_t mcs, const vo
 }
 
 static bool matchLinkMac(const std::span<uint8_t>& frame, bool i_am_master) {
-    if (frame.size() <= 25) return false;
+    if (frame.size() < 25) return false;
     if (std::memcmp(frame.data() + 16, LINK_BSSID.data(), 6) != 0) return false;
     return (*(frame.data() + 9) == (i_am_master ? 0x01 : 0x02));
 }
@@ -141,15 +143,17 @@ static uint64_t nowUs() {
     using namespace std::chrono;
     return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
-// Lit les paquets IP sortants depuis tun0 et les injecte en radio (type 0x02)
-static void forwardTunToRadio(int tun_fd, IRadio* dev, bool is_master, uint8_t mcs) {
+static int forwardTunToRadio(int tun_fd, IRadio* dev, bool is_master, uint8_t mcs) {
     std::array<uint8_t, 1500> ip_buf{};
     ip_buf.at(0) = PKT_TYPE_IP;
+    int sent = 0;
     for (int i = 0; i < 8; ++i) {
         ssize_t n = read(tun_fd, ip_buf.data() + 1, ip_buf.size() - 1);
         if (n <= 0) break;
         sendRadiotapFrame(dev, is_master, mcs, ip_buf.data(), static_cast<size_t>(n) + 1);
+        sent++;
     }
+    return sent;
 }
 
 // ==================== RÔLE MAÎTRE (Station au sol) ====================
@@ -159,6 +163,7 @@ static void runMaster(IRadio* dev, int tun_fd) {
     std::atomic<uint32_t> guard_us{3000}, rx_seq{0};
     std::atomic<int8_t>   last_rssi{-70}, last_snr{15};
     std::atomic<uint64_t> last_rx_us{nowUs()};
+    std::atomic<bool>     linked{false};
 
     std::printf("[MASTER] Demarrage sur Ch %u (%u MHz - 20 MHz SGI 2x2)\n",
                 cur_ch.load(), channelToMhz(cur_ch.load()));
@@ -167,13 +172,24 @@ static void runMaster(IRadio* dev, int tun_fd) {
     std::thread rx_thread([&]() {
         dev->StartRxLoop([&](const Packet& pkt) {
             if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX) return;
-            if (!matchLinkMac(pkt.Data, true)) return;
 
+            uint8_t ch = cur_ch.load();
+            if (pkt.RxAtrib.crc_err) {
+                engine.injectRssiSnr(ch, -50, 0, false);
+                uint32_t g_us = 3000;
+                uint8_t n_mcs = target_mcs.load();
+                target_ch.store(engine.pickBest(ch, 5, n_mcs, g_us));
+                guard_us.store(g_us);
+                target_mcs.store(n_mcs);
+                return;
+            }
+
+            if (!matchLinkMac(pkt.Data, true)) return;
             const uint8_t* p = pkt.Data.data() + 24;
             size_t plen = pkt.Data.size() - 24;
 
             if (*p == PKT_TYPE_IP) {
-                size_t ret = write(tun_fd, p + 1, plen - 1);
+                if (plen > 32) write(tun_fd, p + 1, plen - 1); // Ignore heartbeat 32 octets
                 last_rx_us.store(nowUs());
 
                 int8_t rssi = static_cast<int8_t>(std::max(*(pkt.RxAtrib.rssi + 0), *(pkt.RxAtrib.rssi + 1))) - 100;
@@ -182,9 +198,13 @@ static void runMaster(IRadio* dev, int tun_fd) {
                 last_snr.store(snr);
                 rx_seq.fetch_add(1);
 
-                uint8_t ch = cur_ch.load();
-                engine.injectRssiSnr(ch, rssi, snr, !pkt.RxAtrib.crc_err);
+                if (!linked.exchange(true)) {
+                    std::printf("[MASTER] ACCROCHAGE ESCLAVE sur Ch %u (%u MHz) | RSSI=%d dBm SNR=%d dB\n",
+                                ch, channelToMhz(ch), rssi, snr);
+                    std::fflush(stdout);
+                }
 
+                engine.injectRssiSnr(ch, rssi, snr, true);
                 uint32_t g_us = 3000;
                 uint8_t n_mcs = target_mcs.load();
                 uint8_t b_ch  = engine.pickBest(ch, snr, n_mcs, g_us);
@@ -200,17 +220,27 @@ static void runMaster(IRadio* dev, int tun_fd) {
         uint64_t now = nowUs();
         forwardTunToRadio(tun_fd, dev, true, target_mcs.load());
 
-        if ((now - last_rx_us.load()) > (FAILSAFE_MS * 1000ULL)) {
-            if (cur_ch.load() != RESCUE_CH) {
-                uint8_t old_ch = cur_ch.exchange(RESCUE_CH);
-                target_ch.store(RESCUE_CH);
-                target_mcs.store(0);
-                dev->SetMonitorChannel(makeChan20(RESCUE_CH));
-                std::printf("[MASTER] FAILSAFE : Ch %u (%u MHz) -> Ch %u (%u MHz) | MCS=0\n",
-                            old_ch, channelToMhz(old_ch), RESCUE_CH, channelToMhz(RESCUE_CH));
+        // Palier de 500 ms sur chaque canal pour laisser l'Esclave (60 ms) nous accrocher
+        if ((now - last_rx_us.load()) > 500000) {
+            last_rx_us.store(now);
+            linked.store(false);
+            uint8_t ch = cur_ch.load();
+            engine.injectRssiSnr(ch, -95, 0, false);
+            uint32_t g_us = 3000;
+            uint8_t n_mcs = 0;
+            uint8_t next = engine.pickBest(ch, 5, n_mcs, g_us);
+
+            if (next != ch) {
+                SyncFrame ctrl{PKT_TYPE_SYNC, 0x44455653, rx_seq.load(), -95, 0, next, n_mcs};
+                sendRadiotapFrame(dev, true, 0, &ctrl, sizeof(ctrl));
+                cur_ch.store(next);
+                target_ch.store(next);
+                dev->FastRetune(next);
+                std::printf("[MASTER] RECHERCHE/PERTE : Ch %u (%u MHz) -> Ch %u (%u MHz)\n",
+                            ch, channelToMhz(ch), next, channelToMhz(next));
                 std::fflush(stdout);
             }
-        } else if ((now - last_sync_us) >= 50000) {
+        } else if ((now - last_sync_us) >= 15000) {
             last_sync_us = now;
             uint8_t ch = cur_ch.load(), next = target_ch.load(), mcs = target_mcs.load();
             SyncFrame ctrl{PKT_TYPE_SYNC, 0x44455653, rx_seq.load(), last_rssi.load(), last_snr.load(), next, mcs};
@@ -234,6 +264,9 @@ static void runMaster(IRadio* dev, int tun_fd) {
 static void runSlave(IRadio* dev, int tun_fd) {
     std::atomic<uint8_t>  cur_ch{149}, target_ch{149}, cur_mcs{2};
     std::atomic<uint64_t> last_ctrl_us{nowUs()};
+    std::atomic<bool>     linked{false};
+    const std::array<uint8_t, 12> scan_list = {149, 153, 157, 161, 165, 36, 40, 44, 48, 1, 6, 11};
+    size_t scan_idx = 0;
 
     std::printf("[SLAVE] Demarrage sur Ch %u (%u MHz - 20 MHz SGI 2x2)\n",
                 cur_ch.load(), channelToMhz(cur_ch.load()));
@@ -247,21 +280,33 @@ static void runSlave(IRadio* dev, int tun_fd) {
             const uint8_t* p = pkt.Data.data() + 24;
             size_t plen = pkt.Data.size() - 24;
 
-            if (*p == PKT_TYPE_IP) {
-                size_t ret = write(tun_fd, p + 1, plen - 1);
+            if (*p == PKT_TYPE_IP && plen > 32) {
+                write(tun_fd, p + 1, plen - 1);
             } else if (*p == PKT_TYPE_SYNC && plen >= sizeof(SyncFrame)) {
                 const auto* ctrl = reinterpret_cast<const SyncFrame*>(p);
                 if (ctrl->magic == 0x44455653) {
                     last_ctrl_us.store(nowUs());
                     cur_mcs.store(ctrl->next_mcs);
                     target_ch.store(ctrl->next_ch);
+                    if (!linked.exchange(true)) {
+                        uint8_t ch = cur_ch.load();
+                        std::printf("[SLAVE] ACCROCHAGE MAITRE sur Ch %u (%u MHz) | MCS=%u\n",
+                                    ch, channelToMhz(ch), ctrl->next_mcs);
+                        std::fflush(stdout);
+                    }
                 }
             }
         });
     });
 
+    uint64_t last_tx_us = nowUs();
+    std::array<uint8_t, 32> hb{};
+    hb.at(0) = PKT_TYPE_IP;
+
     while (true) {
+        uint64_t now = nowUs();
         uint8_t ch = cur_ch.load(), next = target_ch.load();
+
         if (next != ch) {
             uint32_t g_us = ((ch <= 14) != (next <= 14)) ? 4500 : 3000;
             std::this_thread::sleep_for(std::chrono::microseconds(g_us));
@@ -270,17 +315,26 @@ static void runSlave(IRadio* dev, int tun_fd) {
             std::printf("[SLAVE] SAUT SYNCHRO : Ch %u (%u MHz) -> Ch %u (%u MHz) | MCS=%u\n",
                         ch, channelToMhz(ch), next, channelToMhz(next), cur_mcs.load());
             std::fflush(stdout);
-        } else if ((nowUs() - last_ctrl_us.load()) > (FAILSAFE_MS * 1000ULL) && ch != RESCUE_CH) {
-            cur_ch.store(RESCUE_CH);
-            target_ch.store(RESCUE_CH);
+        } else if ((now - last_ctrl_us.load()) > 60000) {
+            last_ctrl_us.store(now);
+            linked.store(false);
+            uint8_t scan_ch = scan_list.at(scan_idx++ % scan_list.size());
+            cur_ch.store(scan_ch);
+            target_ch.store(scan_ch);
             cur_mcs.store(0);
-            dev->SetMonitorChannel(makeChan20(RESCUE_CH));
-            std::printf("[SLAVE] FAILSAFE : Ch %u (%u MHz) -> Ch %u (%u MHz) | MCS=0\n",
-                        ch, channelToMhz(ch), RESCUE_CH, channelToMhz(RESCUE_CH));
+            dev->FastRetune(scan_ch);
+            std::printf("[SLAVE] RECHERCHE MAITRE : Ch %u (%u MHz) -> Ch %u (%u MHz)\n",
+                        ch, channelToMhz(ch), scan_ch, channelToMhz(scan_ch));
             std::fflush(stdout);
         }
 
-        forwardTunToRadio(tun_fd, dev, false, cur_mcs.load());
+        int sent = forwardTunToRadio(tun_fd, dev, false, cur_mcs.load());
+        if (sent > 0) {
+            last_tx_us = now;
+        } else if ((now - last_tx_us) >= 10000) {
+            last_tx_us = now;
+            sendRadiotapFrame(dev, false, cur_mcs.load(), hb.data(), hb.size());
+        }
         std::this_thread::sleep_for(std::chrono::microseconds(500));
     }
     rx_thread.join();
