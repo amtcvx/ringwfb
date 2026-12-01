@@ -14,6 +14,10 @@ ping 10.0.0.2
 ssh pprz@10.0.0.2
 
 */
+// Compilation : g++ -std=c++20 -O2 devourer_sync.cpp -I/chemin/devourer/src -L/chemin/devourer/build -ldevourer -lusb-1.0 -lpthread -o devourer_sync
+// Lancement   : sudo ./devourer_sync --master   (puis: sudo ip addr add 10.0.0.1/24 dev tun0 && sudo ip link set tun0 mtu 1400 up)
+//               sudo ./devourer_sync --slave    (puis: sudo ip addr add 10.0.0.2/24 dev tun0 && sudo ip link set tun0 mtu 1400 up)
+
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -65,22 +69,32 @@ public:
     void injectRssiSnr(uint8_t ch, int8_t rssi, int8_t snr, bool ok) {
         for (auto& e : table_) {
             if (e.ch == ch) {
-                if (!ok || snr < 12) {
-                    e.score = std::max(0.0f, e.score - 35.0f);
+                if (!ok || snr < 11) {
+                    e.score = std::max(0.0f, e.score - 8.0f); // Pénalité progressive
                 } else {
                     float q = std::clamp((snr - 6.0f) * 4.0f, 0.0f, 100.0f);
                     if (e.is_5g && rssi < -84) q -= 20.0f;
                     e.score = 0.7f * e.score + 0.3f * q;
                 }
             } else {
-                e.score = std::min(e.is_5g ? 80.0f : 65.0f, e.score + 0.5f);
+                e.score = std::min(e.is_5g ? 80.0f : 65.0f, e.score + 0.2f);
             }
         }
     }
     uint8_t pickBest(uint8_t cur_ch, int8_t snr, uint8_t& out_mcs, uint32_t& guard_us) {
-        Entry best = table_.front();
-        for (const auto& e : table_) if (e.score > best.score) best = e;
+        Entry current = table_.front();
+        Entry best    = table_.front();
+        for (const auto& e : table_) {
+            if (e.ch == cur_ch) current = e;
+            if (e.score > best.score) best = e;
+        }
         out_mcs = (snr >= 16) ? 3 : (snr >= 12) ? 2 : (snr >= 9) ? 1 : 0;
+
+        // Hystérésis de +15 points : évite les oscillations entre deux canaux proches
+        if (best.ch != cur_ch && best.score < (current.score + 15.0f)) {
+            guard_us = 3000;
+            return cur_ch;
+        }
         guard_us = ((cur_ch <= 14) != !best.is_5g) ? 4500 : 3000;
         return best.ch;
     }
@@ -117,8 +131,8 @@ static void sendRadiotapFrame(IRadio* dev, bool is_master, uint8_t mcs, const vo
         0x07, 0x04, mcs, 0x00, 0x00
     };
     std::array<uint8_t, 24> hdr80211{};
-    hdr80211.at(0) = 0x08; // Data frame
-    hdr80211.at(1) = 0x00; // IBSS / Ad-Hoc (ToDS=0, FromDS=0)
+    hdr80211.at(0) = 0x08;
+    hdr80211.at(1) = 0x00;
     std::memcpy(hdr80211.data() + 4, LINK_BSSID.data(), 6);
     hdr80211.at(9) = is_master ? 0x02 : 0x01;
     std::memcpy(hdr80211.data() + 10, LINK_BSSID.data(), 6);
@@ -175,12 +189,15 @@ static void runMaster(IRadio* dev, int tun_fd) {
 
             uint8_t ch = cur_ch.load();
             if (pkt.RxAtrib.crc_err) {
-                engine.injectRssiSnr(ch, -50, 0, false);
-                uint32_t g_us = 3000;
-                uint8_t n_mcs = target_mcs.load();
-                target_ch.store(engine.pickBest(ch, 5, n_mcs, g_us));
-                guard_us.store(g_us);
-                target_mcs.store(n_mcs);
+                int8_t jam_rssi = static_cast<int8_t>(std::max(*(pkt.RxAtrib.rssi + 0), *(pkt.RxAtrib.rssi + 1))) - 100;
+                if (jam_rssi > -75) { // Pénalise uniquement si brouilleur proche et fort
+                    engine.injectRssiSnr(ch, jam_rssi, 0, false);
+                    uint32_t g_us = 3000;
+                    uint8_t n_mcs = target_mcs.load();
+                    target_ch.store(engine.pickBest(ch, 5, n_mcs, g_us));
+                    guard_us.store(g_us);
+                    target_mcs.store(n_mcs);
+                }
                 return;
             }
 
@@ -189,7 +206,7 @@ static void runMaster(IRadio* dev, int tun_fd) {
             size_t plen = pkt.Data.size() - 24;
 
             if (*p == PKT_TYPE_IP) {
-                if (plen > 32) write(tun_fd, p + 1, plen - 1); // Ignore heartbeat 32 octets
+                if (plen > 32) write(tun_fd, p + 1, plen - 1);
                 last_rx_us.store(nowUs());
 
                 int8_t rssi = static_cast<int8_t>(std::max(*(pkt.RxAtrib.rssi + 0), *(pkt.RxAtrib.rssi + 1))) - 100;
@@ -215,12 +232,12 @@ static void runMaster(IRadio* dev, int tun_fd) {
         });
     });
 
-    uint64_t last_sync_us = 0;
+    uint64_t last_sync_us = 0, last_hop_us = 0;
     while (true) {
         uint64_t now = nowUs();
         forwardTunToRadio(tun_fd, dev, true, target_mcs.load());
 
-        // Palier de 500 ms sur chaque canal pour laisser l'Esclave (60 ms) nous accrocher
+        // Perte de signal > 500 ms : recherche du prochain meilleur canal
         if ((now - last_rx_us.load()) > 500000) {
             last_rx_us.store(now);
             linked.store(false);
@@ -235,18 +252,27 @@ static void runMaster(IRadio* dev, int tun_fd) {
                 sendRadiotapFrame(dev, true, 0, &ctrl, sizeof(ctrl));
                 cur_ch.store(next);
                 target_ch.store(next);
+                last_hop_us = now;
                 dev->FastRetune(next);
-                std::printf("[MASTER] RECHERCHE/PERTE : Ch %u (%u MHz) -> Ch %u (%u MHz)\n",
+                std::printf("[MASTER] PERTE/RECHERCHE : Ch %u (%u MHz) -> Ch %u (%u MHz)\n",
                             ch, channelToMhz(ch), next, channelToMhz(next));
                 std::fflush(stdout);
             }
-        } else if ((now - last_sync_us) >= 15000) {
+        } else if ((now - last_sync_us) >= 20000) {
             last_sync_us = now;
             uint8_t ch = cur_ch.load(), next = target_ch.load(), mcs = target_mcs.load();
+
+            // Interdit un nouveau saut volontaire avant 2 secondes (2 000 000 us)
+            if (next != ch && (now - last_hop_us) < 2000000ULL) {
+                next = ch;
+                target_ch.store(ch);
+            }
+
             SyncFrame ctrl{PKT_TYPE_SYNC, 0x44455653, rx_seq.load(), last_rssi.load(), last_snr.load(), next, mcs};
             sendRadiotapFrame(dev, true, 0, &ctrl, sizeof(ctrl));
 
             if (next != ch) {
+                last_hop_us = now;
                 std::this_thread::sleep_for(std::chrono::microseconds(guard_us.load()));
                 cur_ch.store(next);
                 dev->FastRetune(next);
@@ -363,7 +389,7 @@ int main(int argc, char** argv) {
     radio->InitWrite(makeChan20(149));
 
     if (is_master) runMaster(radio.get(), tun_fd);
-    else           runSlave(radio.get(), tun_fd);
+    else runSlave(radio.get(), tun_fd);
 
     radio.reset();
     close(tun_fd);
@@ -371,4 +397,3 @@ int main(int argc, char** argv) {
     libusb_exit(ctx);
     return 0;
 }
-
