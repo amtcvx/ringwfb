@@ -36,7 +36,7 @@ ssh pprz@10.0.0.2
 constexpr uint16_t USB_VID  = 0x0b05;
 constexpr uint16_t USB_PID  = 0x17d2;
 constexpr uint8_t  CHAN_5G  = 149;        // Canal nominal 5 GHz
-constexpr uint8_t  CHAN_2G  = 6;          // Canal de secours / RDV 2.4 GHz
+constexpr uint8_t  CHAN_2G  = 6;          // Canal de secours 2.4 GHz
 constexpr uint32_t HB_MAGIC = 0x48425431; // "HBT1"
 
 const std::vector<uint8_t> SCAN_LIST = {
@@ -119,12 +119,8 @@ public:
         radio_  = driver_->CreateRadio(handle_, nullptr, usb_lock_);
         if (!radio_) return false;
 
-        // 1. SetTxMode AVANT InitWrite (20 MHz + SGI + STBC 2 antennes)
-        auto mode = devourer::parse_tx_mode_str("MCS0/20/SGI");
-        mode.stbc = 1;
-        radio_->SetTxMode(mode);
-
-        // 2. InitWrite EN SECOND
+        // Mode validé par txdemo (20 MHz + SGI, 1SS = même flux sur 2 antennes par CDD)
+        radio_->SetTxMode(devourer::parse_tx_mode_str("MCS0/20/SGI"));
         radio_->InitWrite(SelectedChannel{CHAN_5G, 0, CHANNEL_WIDTH_20});
 
         usb_thread_ = std::thread([this]() {
@@ -281,21 +277,15 @@ int main(int argc, char** argv) {
         int64_t silence = (engine.last_rx_ms > 0) ? (now - engine.last_rx_ms) : 999999;
         bool link_up    = (silence < 300);
 
+        // Maître et Esclave restent verrouillés sur CH:149 au démarrage ;
+        // le micro-scan 29 canaux s'active dès que le lien est établi si SNR < 11 dB.
         if (is_master) {
             if (announce_cnt > 0) {
                 if (--announce_cnt == 0) engine.switch_channel(target_chan);
-            } else if (!link_up) {
-                // Cycle 6 s : 4000 ms sur CH:149 (5 GHz) + 2000 ms sur CH:6 (2.4 GHz)
-                target_chan = ((now % 6000) < 4000) ? CHAN_5G : CHAN_2G;
-                engine.switch_channel(target_chan);
-            } else if (engine.last_snr < 11) {
+            } else if (link_up && engine.last_snr < 11) {
                 target_chan  = engine.micro_scan();
                 announce_cnt = 4;
             }
-        } else if (!link_up) {
-            // Cycle 2.5 s : 2000 ms sur CH:149 (5 GHz) + 500 ms sur CH:6 (2.4 GHz)
-            uint8_t want_ch = ((now % 2500) < 2000) ? CHAN_5G : CHAN_2G;
-            engine.switch_channel(want_ch);
         }
 
         HeartbeatMsg hb{HB_MAGIC, seq++, engine.current_chan.load(), target_chan,
