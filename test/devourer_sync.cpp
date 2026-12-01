@@ -1,5 +1,5 @@
 /*
- *
+
 g++ -std=c++20 -O2 devourer_sync.cpp -I../devourer/src -L../devourer/build -ldevourer -lusb-1.0 -lpthread -o devourer_sync
 
 Station au sol
@@ -14,10 +14,6 @@ ping 10.0.0.2
 ssh pprz@10.0.0.2
 
 */
-// Compilation : g++ -std=c++20 -O2 devourer_sync.cpp -I/chemin/devourer/src -L/chemin/devourer/build -ldevourer -lusb-1.0 -lpthread -o devourer_sync
-// Lancement   : sudo ./devourer_sync --master   (puis: sudo ip addr add 10.0.0.1/24 dev tun0 && sudo ip link set tun0 mtu 1400 up)
-//               sudo ./devourer_sync --slave    (puis: sudo ip addr add 10.0.0.2/24 dev tun0 && sudo ip link set tun0 mtu 1400 up)
-
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -154,6 +150,13 @@ static void forwardTunToRadio(int tun_fd, IRadio* dev, bool is_master, uint8_t m
     }
 }
 
+// Convertit un numéro de canal IEEE (2.4 GHz ou 5 GHz) en fréquence centrale (MHz)
+static uint32_t channelToMhz(uint8_t ch) {
+    if (ch == 14) return 2484;
+    if (ch >= 1 && ch <= 13) return 2407 + (static_cast<uint32_t>(ch) * 5);
+    return 5000 + (static_cast<uint32_t>(ch) * 5); // Bande 5 GHz (ex: Ch 149 -> 5745 MHz)
+}
+
 // ==================== RÔLE MAÎTRE (Station au sol) ====================
 static void runMaster(IRadio* dev, int tun_fd) {
     BestChannelEngine engine;
@@ -193,6 +196,7 @@ static void runMaster(IRadio* dev, int tun_fd) {
         });
     });
 
+    std::printf("[MASTER] Demarrage sur Ch %u (%u MHz - 20 MHz SGI)\n", cur_ch.load(), channelToMhz(cur_ch.load()));
     uint64_t last_sync_us = 0;
     while (true) {
         uint64_t now = nowUs();
@@ -204,6 +208,7 @@ static void runMaster(IRadio* dev, int tun_fd) {
                 target_ch.store(RESCUE_CH);
                 target_mcs.store(0);
                 dev->SetMonitorChannel(makeChan20(RESCUE_CH));
+		std::printf("[MASTER] Failsafe -> Bascule sur Ch %u (%u MHz)\n", RESCUE_CH, channelToMhz(RESCUE_CH));
             }
         } else if ((now - last_sync_us) >= 10000) { // Trame de sync toutes les 10 ms
             last_sync_us = now;
@@ -215,6 +220,8 @@ static void runMaster(IRadio* dev, int tun_fd) {
                 std::this_thread::sleep_for(std::chrono::microseconds(guard_us.load()));
                 cur_ch.store(next);
                 dev->FastRetune(next);
+		std::printf("[MASTER] Saut synchro -> Ch %u (%u MHz) | MCS=%u | RSSI=%d dBm SNR=%d dB\n",
+                  next, channelToMhz(next), mcs, last_rssi.load(), last_snr.load());
             }
         }
         std::this_thread::sleep_for(std::chrono::microseconds(500));
@@ -248,6 +255,7 @@ static void runSlave(IRadio* dev, int tun_fd) {
         });
     });
 
+    std::printf("[SLAVE] Demarrage sur Ch %u (%u MHz - 20 MHz SGI)\n", cur_ch.load(), channelToMhz(cur_ch.load()));
     while (true) {
         uint8_t ch = cur_ch.load(), next = target_ch.load();
         if (next != ch) {
@@ -255,11 +263,14 @@ static void runSlave(IRadio* dev, int tun_fd) {
             std::this_thread::sleep_for(std::chrono::microseconds(g_us));
             cur_ch.store(next);
             dev->FastRetune(next);
+	    std::printf("[SLAVE] Saut synchro -> Ch %u (%u MHz) | MCS=%u\n",
+              next, channelToMhz(next), cur_mcs.load());
         } else if ((nowUs() - last_ctrl_us.load()) > (FAILSAFE_MS * 1000ULL) && ch != RESCUE_CH) {
             cur_ch.store(RESCUE_CH);
             target_ch.store(RESCUE_CH);
             cur_mcs.store(0);
             dev->SetMonitorChannel(makeChan20(RESCUE_CH));
+	    std::printf("[SLAVE] Failsafe -> Bascule sur Ch %u (%u MHz)\n", RESCUE_CH, channelToMhz(RESCUE_CH));
         }
 
         forwardTunToRadio(tun_fd, dev, false, cur_mcs.load()); // Réponses SSH / données
