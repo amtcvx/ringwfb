@@ -136,7 +136,6 @@ public:
         radio_  = driver_->CreateRadio(handle_, nullptr, usb_lock_);
         if (!radio_) return false;
 
-        // MCS3/20/SGI (28.9 Mbps 16-QAM, 2 antennes CDD) : zéro perte sur les trames clés H.265
         rtap_hdr = {0x00, 0x00, 0x0a, 0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x00};
         radio_->SetTxMode(devourer::parse_tx_mode_str("MCS3/20/SGI"));
         radio_->InitWrite(SelectedChannel{CHAN_5G, 0, CHANNEL_WIDTH_20});
@@ -262,7 +261,7 @@ int main(int argc, char** argv) {
         }
     });
 
-    // Thread FPV zéro-copie par lots (recvmmsg -> send_packets)
+    // Thread FPV zéro-copie par lots + duplication sélective des NALU H.265 critiques (IDR/VPS/SPS/PPS)
     std::thread fpv_thread([&]() {
         if (is_master) return;
         constexpr size_t BATCH = 8, MAX_UDP = 1400;
@@ -289,9 +288,17 @@ int main(int argc, char** argv) {
             int cnt = recvmmsg(udp_fd, msgs.data(), BATCH, MSG_WAITFORONE, nullptr);
             if (cnt > 0) {
                 std::vector<TxPacketView> views;
-                views.reserve(cnt);
-                for (int i = 0; i < cnt; ++i)
-                    views.push_back({bufs.at(i).data(), hlen + msgs.at(i).msg_len});
+                views.reserve(cnt * 2);
+                for (int i = 0; i < cnt; ++i) {
+                    size_t ulen = msgs.at(i).msg_len;
+                    const uint8_t* uptr = bufs.at(i).data() + hlen;
+                    views.push_back({bufs.at(i).data(), hlen + ulen});
+                    if (ulen > 14) {
+                        uint8_t nalu = (*(uptr + 12) >> 1) & 0x3F;
+                        if (nalu == 49) nalu = *(uptr + 14) & 0x3F;
+                        if (nalu >= 16 && nalu <= 34) views.push_back({bufs.at(i).data(), hlen + ulen});
+                    }
+                }
                 engine.send_batch(views);
             }
         }
@@ -303,10 +310,10 @@ int main(int argc, char** argv) {
     while (running) {
         int64_t now = RadioEngine::now_ms();
         int64_t silence = (engine.last_rx_ms > 0) ? (now - engine.last_rx_ms) : 999999;
-        bool link_up = (silence < 450);
+        bool link_up = (silence < 500);
         bool raw_jam = !link_up || !engine.remote_link_ok || (engine.last_snr < 14) || (engine.remote_snr < 14);
         jam_cnt = raw_jam ? (jam_cnt + 1) : 0;
-        bool jammed = (jam_cnt >= 4);
+        bool jammed = (jam_cnt >= 3);
 
         if (is_master) {
             if (announce_cnt > 0) { if (--announce_cnt == 0) engine.switch_channel(target_chan); }
@@ -341,7 +348,7 @@ int main(int argc, char** argv) {
                 engine.tx_ok_cnt.load(), engine.rx_raw_cnt.load(), engine.fpv_pkts.load());
             std::fflush(console_out);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     tun_thread.join(); fpv_thread.join();
     return 0;
