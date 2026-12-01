@@ -8,8 +8,12 @@ gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,encoding-nam
   rtpjitterbuffer latency=30 do-lost=true drop-on-latency=true ! \
   rtph265depay ! h265parse ! avdec_h265 output-corrupt=false ! autovideosink sync=false
 
-gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
-  rtpjitterbuffer latency=30 do-lost=true ! rtpulpfecdec pt=122 ! \
+gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96,ssrc=(uint)123456" ! \
+  rtpstorage size-time=220000000 ! \
+  rtpssrcdemux ! application/x-rtp,payload=96,clock-rate=90000,media=video,encoding-name=H265 ! \
+  rtpjitterbuffer latency=30 do-lost=true ! \
+  rtpulpfecdec pt=122 ! \
+  rtpptdemux ! application/x-rtp,payload=96,clock-rate=90000,media=video,encoding-name=H265 ! \
   rtph265depay ! h265parse ! avdec_h265 output-corrupt=false ! autovideosink sync=false
 
 sudo ./rf_tunnel --slave
@@ -22,9 +26,11 @@ gst-launch-1.0 -v videotestsrc is-live=true pattern=ball ! \
   rtph265pay config-interval=1 pt=96 mtu=1100 aggregate-mode=zero-latency ! \
   udpsink host=127.0.0.1 port=5600 sync=false
 
-gst-launch-1.0 videotestsrc is-live=true pattern=ball ! video/x-raw,width=640,height=480,framerate=30/1 ! \
+gst-launch-1.0 videotestsrc is-live=true pattern=ball ! \
+  video/x-raw,width=640,height=480,framerate=30/1 ! \
   x265enc tune=zerolatency bitrate=1800 speed-preset=ultrafast key-int-max=30 ! \
-  rtph265pay config-interval=1 pt=96 mtu=1100 ! rtpulpfecenc percentage=30 pt=122 ! \
+  rtph265pay ssrc=123456 config-interval=1 pt=96 mtu=1100 ! \
+  rtpulpfecenc percentage=30 pt=122 ! \
   udpsink host=127.0.0.1 port=5600 sync=false
 
 ssh pprz@10.0.0.2
