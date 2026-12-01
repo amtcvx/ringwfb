@@ -36,7 +36,7 @@ constexpr uint16_t USB_VID  = 0x0b05;
 constexpr uint16_t USB_PID  = 0x17d2;
 constexpr uint8_t  CHAN_5G  = 149;        // Canal nominal 5 GHz
 constexpr uint8_t  CHAN_2G  = 6;          // Canal de secours / RDV 2.4 GHz
-constexpr uint32_t HB_MAGIC = 0x48425431; // "HBT1"
+constexpr uint32_t HB_MAGIC = 0x48425431; // "HBT1" (0x31, 0x54, 0x42, 0x48 en LE)
 
 const std::vector<uint8_t> SCAN_LIST = {
     149, 153, 157, 161, 165, 36, 40, 44, 48, 52, 56, 60, 64,
@@ -46,13 +46,13 @@ const std::vector<uint8_t> SCAN_LIST = {
 
 enum PktType : uint8_t { PKT_HEARTBEAT = 0x01, PKT_IP_TUNNEL = 0x02 };
 
-// 10 octets Radiotap (TX_FLAGS rate-less) + 24 octets 802.11 Probe-Req (identique à txdemo)
+// 10 octets Radiotap (TX_FLAGS rate-less) + 24 octets 802.11 Probe-Req (MAC Unicast)
 constexpr std::array<uint8_t, 34> TX_HEADER = {
     0x00, 0x00, 0x0a, 0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x00, // Radiotap TX_FLAGS
     0x40, 0x00, 0x00, 0x00,                                     // FC: Mgmt/Probe-Req
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff,                         // Addr1: Broadcast
-    0x57, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr2: SA (offset 10 dans 802.11)
-    0x57, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr3: BSSID (offset 16 dans 802.11)
+    0x02, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr2: SA Unicast
+    0x02, 0x42, 0x75, 0x05, 0xd6, 0x00,                         // Addr3: BSSID Unicast
     0x80, 0x00                                                  // Seq Ctrl
 };
 
@@ -107,6 +107,7 @@ public:
         if (libusb_kernel_driver_active(handle_, 0) == 1)
             libusb_detach_kernel_driver(handle_, 0);
         libusb_claim_interface(handle_, 0);
+        libusb_reset_device(handle_); // Réinitialisation USB propre (comme txdemo)
 
         auto logger = std::make_shared<Logger>();
         logger->set_level(Logger::Level::Error);
@@ -114,10 +115,9 @@ public:
         driver_ = std::make_unique<WiFiDriver>(logger);
         radio_  = driver_->CreateRadio(handle_);
 
-        // 1. InitWrite EN PREMIER, puis SetTxMode explicite (20 MHz + SGI + STBC 2 antennes)
         radio_->InitWrite(SelectedChannel{CHAN_5G, 0, CHANNEL_WIDTH_20});
         auto tx_mode = devourer::parse_tx_mode_str("MCS0/20/SGI");
-        tx_mode.stbc = 1;
+        tx_mode.stbc = 1; // Même flux simultané sur les 2 antennes
         radio_->SetTxMode(tx_mode);
 
         usb_thread_ = std::thread([this]() {
@@ -137,6 +137,11 @@ public:
     void send_frame(PktType type, const void* data, size_t len) {
         std::vector<uint8_t> buf(TX_HEADER.begin(), TX_HEADER.end());
         buf.push_back(static_cast<uint8_t>(type));
+        if (type == PKT_IP_TUNNEL) {
+            uint32_t magic = HB_MAGIC;
+            const auto* mptr = reinterpret_cast<const uint8_t*>(&magic);
+            buf.insert(buf.end(), mptr, mptr + sizeof(magic));
+        }
         const auto* ptr = static_cast<const uint8_t*>(data);
         buf.insert(buf.end(), ptr, ptr + len);
 
@@ -192,29 +197,30 @@ private:
         if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX || pkt.RxAtrib.crc_err) return;
         rx_raw_cnt++;
 
-        size_t fcs_len = pkt.RxAtrib.fcs_present ? 4 : 0;
-        if (pkt.Data.size() <= 25 + fcs_len) return;
-        if (std::memcmp(pkt.Data.data() + 10, TX_HEADER.data() + 20, 6) != 0) return;
+        const uint8_t* begin = pkt.Data.data();
+        const uint8_t* end   = begin + pkt.Data.size();
+        const std::array<uint8_t, 4> sig = {0x31, 0x54, 0x42, 0x48}; // HB_MAGIC LE
+
+        auto it = std::search(begin, end, sig.begin(), sig.end());
+        if (it == end || it == begin) return;
 
         uint8_t raw_rssi = std::max(*pkt.RxAtrib.rssi, *(pkt.RxAtrib.rssi + 1));
         last_rssi  = static_cast<int8_t>(static_cast<int>(raw_rssi) - 100);
         last_snr   = std::max(*pkt.RxAtrib.snr, *(pkt.RxAtrib.snr + 1));
         last_rx_ms = now_ms();
 
-        uint8_t type = *(pkt.Data.data() + 24);
-        size_t payload_len = pkt.Data.size() - 25 - fcs_len;
-        const uint8_t* payload = pkt.Data.data() + 25;
+        uint8_t type = *(it - 1);
+        size_t avail = static_cast<size_t>(end - it);
+        size_t fcs_len = pkt.RxAtrib.fcs_present ? 4 : 0;
 
-        if (type == PKT_HEARTBEAT && payload_len >= sizeof(HeartbeatMsg)) {
-            const auto* hb = reinterpret_cast<const HeartbeatMsg*>(payload);
-            if (hb->magic == HB_MAGIC) {
-                remote_rssi = hb->peer_rssi;
-                remote_snr  = hb->peer_snr;
-                uint8_t desired = (hb->next_chan != hb->active_chan) ? hb->next_chan : hb->active_chan;
-                if (desired != current_chan) switch_channel(desired);
-            }
-        } else if (type == PKT_IP_TUNNEL && payload_len > 0) {
-            write(tun_fd_, payload, payload_len);
+        if (type == PKT_HEARTBEAT && avail >= sizeof(HeartbeatMsg)) {
+            const auto* hb = reinterpret_cast<const HeartbeatMsg*>(it);
+            remote_rssi = hb->peer_rssi;
+            remote_snr  = hb->peer_snr;
+            uint8_t desired = (hb->next_chan != hb->active_chan) ? hb->next_chan : hb->active_chan;
+            if (desired != current_chan) switch_channel(desired);
+        } else if (type == PKT_IP_TUNNEL && avail > 4 + fcs_len) {
+            write(tun_fd_, it + 4, avail - 4 - fcs_len);
         }
     }
 
