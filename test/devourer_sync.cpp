@@ -3,21 +3,35 @@
 g++ -std=c++20 -O2 devourer_sync.cpp -I../devourer/src -L../devourer/build -ldevourer -lusb-1.0 -lpthread -o devourer_sync
 
 Station au sol
-./devourer_sync --master
+sudo ./devourer_sync --master
+sudo ip addr add 10.0.0.1/24 dev tun0 && sudo ip link set tun0 mtu 1400 up
 
 Drone / Caméra)
-./devourer_sync --slave
+sudo ./devourer_sync --slave
+sudo ip addr add 10.0.0.2/24 dev tun0 && sudo ip link set tun0 mtu 1400 up
+
+ping 10.0.0.2
+ssh pprz@10.0.0.2
 
 */
-#include <array>
+// Compilation : g++ -std=c++20 -O2 devourer_sync.cpp -I/chemin/devourer/src -L/chemin/devourer/build -ldevourer -lusb-1.0 -lpthread -o devourer_sync
+// Lancement   : sudo ./devourer_sync --master   (puis: sudo ip addr add 10.0.0.1/24 dev tun0 && sudo ip link set tun0 mtu 1400 up)
+//               sudo ./devourer_sync --slave    (puis: sudo ip addr add 10.0.0.2/24 dev tun0 && sudo ip link set tun0 mtu 1400 up)
+
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <array>
 #include <vector>
 #include <algorithm>
 #include <chrono>
 #include <thread>
 #include <atomic>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <linux/if.h>
+#include <linux/if_tun.h>
 #include <libusb-1.0/libusb.h>
 
 #include "WiFiDriver.h"
@@ -25,19 +39,24 @@ Drone / Caméra)
 #include "RxPacket.h"
 #include "DeviceConfig.h"
 #include "UsbOpen.h"
-#include "logger.h"
 
 constexpr uint16_t USB_VID_ASUS     = 0x0b05;
 constexpr uint16_t USB_PID_USB_AC56 = 0x17d2;
 constexpr uint8_t  RESCUE_CH        = 6;    // Repli 2.4 GHz Ch 6 (20 MHz)
 constexpr uint32_t FAILSAFE_MS      = 150;
+constexpr uint8_t  PKT_TYPE_SYNC    = 0x01; // Trame de synchronisation canal
+constexpr uint8_t  PKT_TYPE_IP      = 0x02; // Paquet IP (SSH, etc.)
+
+// Signature MAC unique de votre liaison (BSSID local)
+constexpr std::array<uint8_t, 6> LINK_BSSID = {0x02, 0xDE, 0xAD, 0xBE, 0xEF, 0x01};
 
 struct __attribute__((packed)) SyncFrame {
+    uint8_t  type;       // PKT_TYPE_SYNC (0x01)
     uint32_t magic;      // 0x44455653 ("DEVS")
     uint32_t seq;
-    int8_t   rssi_dbm;   // RSSI combiné (dBm)
-    int8_t   snr_db;     // SNR combiné (dB)
-    uint8_t  next_ch;    // Prochain meilleur canal IEEE
+    int8_t   rssi_dbm;
+    int8_t   snr_db;
+    uint8_t  next_ch;    // Meilleur canal cible IEEE
     uint8_t  next_mcs;   // MCS 0..3 (Mono-flux sur 2 antennes)
 };
 
@@ -55,7 +74,7 @@ public:
             if (!ok || snr < 10) e.score = std::max(0.0f, e.score - 15.0f);
             else {
                 float q = std::clamp((snr - 6.0f) * 4.0f, 0.0f, 100.0f);
-                if (e.is_5g && rssi < -84) q -= 20.0f; // Favorise 2.4 GHz en limite de portée
+                if (e.is_5g && rssi < -84) q -= 20.0f;
                 e.score = 0.7f * e.score + 0.3f * q;
             }
         }
@@ -69,6 +88,16 @@ public:
     }
 };
 
+static int openTun(const char* dev_name) {
+    struct ifreq ifr{};
+    int fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
+    if (fd < 0) return -1;
+    ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+    std::strncpy(ifr.ifr_name, dev_name, IFNAMSIZ - 1);
+    if (ioctl(fd, TUNSETIFF, &ifr) < 0) { close(fd); return -1; }
+    return fd;
+}
+
 static SelectedChannel makeChan20(uint8_t ch) {
     SelectedChannel sc{};
     sc.Channel = ch;
@@ -77,74 +106,97 @@ static SelectedChannel makeChan20(uint8_t ch) {
     return sc;
 }
 
-// Envoi Radiotap + 802.11 (20 MHz, MCS 0..3 mono-flux sur 2 antennes, SGI 400 ns)
-static void sendRadiotapFrame(IRadio* dev, uint8_t mcs, const void* payload, size_t len) {
+// Envoi Radiotap + 802.11 avec filtrage MAC (20 MHz, MCS 0..3 sur 2 antennes, SGI 400 ns)
+static void sendRadiotapFrame(IRadio* dev, bool is_master, uint8_t mcs, const void* payload, size_t len) {
     std::array<uint8_t, 1600> buf{};
     const std::array<uint8_t, 13> rtap = {
-        0x00, 0x00, 0x0d, 0x00, // version=0, len=13
-        0x00, 0x00, 0x08, 0x00, // present: IEEE80211_RADIOTAP_MCS
-        0x07,                   // known: BW(0x01) | MCS(0x02) | GI(0x04)
-        0x04,                   // flags: BW_20(0x00) | SGI(0x04)
-        mcs, 0x00, 0x00         // MCS 0..3 (dupliqué sur Path A + B)
+        0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x08, 0x00,
+        0x07, 0x04, mcs, 0x00, 0x00
     };
     std::array<uint8_t, 24> hdr80211{};
-    hdr80211.at(0) = 0x08; // Frame Control : Data
+    hdr80211.at(0) = 0x08;
     hdr80211.at(1) = 0x01;
+
+    std::memcpy(hdr80211.data() + 4, LINK_BSSID.data(), 6);
+    hdr80211.at(9) = is_master ? 0x02 : 0x01; // Dest : 0x02 = Esclave, 0x01 = Maître
+
+    std::memcpy(hdr80211.data() + 10, LINK_BSSID.data(), 6);
+    hdr80211.at(15) = is_master ? 0x01 : 0x02; // Src
+
+    std::memcpy(hdr80211.data() + 16, LINK_BSSID.data(), 6); // BSSID
 
     size_t total = rtap.size() + hdr80211.size() + len;
     if (total > buf.size()) return;
-
     std::memcpy(buf.data(), rtap.data(), rtap.size());
     std::memcpy(buf.data() + rtap.size(), hdr80211.data(), hdr80211.size());
     std::memcpy(buf.data() + rtap.size() + hdr80211.size(), payload, len);
     dev->send_packet(buf.data(), total);
 }
 
+static bool matchLinkMac(const std::span<uint8_t>& frame, bool i_am_master) {
+    if (frame.size() <= 25) return false;
+    if (std::memcmp(frame.data() + 16, LINK_BSSID.data(), 6) != 0) return false;
+    return (*(frame.data() + 9) == (i_am_master ? 0x01 : 0x02));
+}
+
 static uint64_t nowUs() {
     using namespace std::chrono;
     return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
+// Lit les paquets IP sortants depuis tun0 et les injecte en radio (type 0x02)
+static void forwardTunToRadio(int tun_fd, IRadio* dev, bool is_master, uint8_t mcs) {
+    std::array<uint8_t, 1500> ip_buf{};
+    ip_buf.at(0) = PKT_TYPE_IP;
+    for (int i = 0; i < 8; ++i) {
+        ssize_t n = read(tun_fd, ip_buf.data() + 1, ip_buf.size() - 1);
+        if (n <= 0) break;
+        sendRadiotapFrame(dev, is_master, mcs, ip_buf.data(), static_cast<size_t>(n) + 1);
+    }
+}
+
 // ==================== RÔLE MAÎTRE (Station au sol) ====================
-static void runMaster(IRadio* dev) {
+static void runMaster(IRadio* dev, int tun_fd) {
     BestChannelEngine engine;
     std::atomic<uint8_t>  cur_ch{149}, target_ch{149}, target_mcs{2};
     std::atomic<uint32_t> guard_us{3000}, rx_seq{0};
     std::atomic<int8_t>   last_rssi{-70}, last_snr{15};
     std::atomic<uint64_t> last_rx_us{nowUs()};
 
-    // Thread RX dédié (ne fait AUCUN appel USB de contrôle pour éviter tout deadlock)
     std::thread rx_thread([&]() {
         dev->StartRxLoop([&](const Packet& pkt) {
             if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX) return;
-            last_rx_us.store(nowUs());
+            if (!matchLinkMac(pkt.Data, true)) return; // Rejette le trafic Wi-Fi voisin
 
-            // Extraction RSSI/SNR Antenne A (index 0) et Antenne B (index 1)
-            int8_t rssi_a = static_cast<int8_t>(pkt.RxAtrib.rssi[0]) - 100;
-            int8_t rssi_b = static_cast<int8_t>(pkt.RxAtrib.rssi[1]) - 100;
-            int8_t rssi   = std::max(rssi_a, rssi_b);
-            int8_t snr    = std::max(pkt.RxAtrib.snr[0], pkt.RxAtrib.snr[1]);
+            const uint8_t* p = pkt.Data.data() + 24;
+            size_t plen = pkt.Data.size() - 24;
 
-            last_rssi.store(rssi);
-            last_snr.store(snr);
-            rx_seq.fetch_add(1);
+            if (*p == PKT_TYPE_IP) {
+                size_t ret = write(tun_fd, p + 1, plen - 1); // Réinjection paquet IP (SSH) dans Linux
+                last_rx_us.store(nowUs());
 
-            uint8_t ch = cur_ch.load();
-            engine.injectRssiSnr(ch, rssi, snr, !pkt.RxAtrib.crc_err);
+                int8_t rssi = static_cast<int8_t>(std::max(*(pkt.RxAtrib.rssi + 0), *(pkt.RxAtrib.rssi + 1))) - 100;
+                int8_t snr  = std::max(*(pkt.RxAtrib.snr + 0), *(pkt.RxAtrib.snr + 1));
+                last_rssi.store(rssi);
+                last_snr.store(snr);
+                rx_seq.fetch_add(1);
 
-            uint32_t g_us = 3000;
-            uint8_t n_mcs = target_mcs.load();
-            uint8_t b_ch  = engine.pickBest(ch, snr, n_mcs, g_us);
-            guard_us.store(g_us);
-            target_mcs.store(n_mcs);
-            target_ch.store(b_ch);
+                uint8_t ch = cur_ch.load();
+                engine.injectRssiSnr(ch, rssi, snr, !pkt.RxAtrib.crc_err);
+
+                uint32_t g_us = 3000;
+                uint8_t n_mcs = target_mcs.load();
+                uint8_t b_ch  = engine.pickBest(ch, snr, n_mcs, g_us);
+                guard_us.store(g_us);
+                target_mcs.store(n_mcs);
+                target_ch.store(b_ch);
+            }
         });
     });
 
-    // Thread principal de contrôle (TX ordre de saut + FastRetune PLL)
-    uint32_t last_sent_seq = 0;
+    uint64_t last_sync_us = 0;
     while (true) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
         uint64_t now = nowUs();
+        forwardTunToRadio(tun_fd, dev, true, target_mcs.load()); // Trafic SSH sortant
 
         if ((now - last_rx_us.load()) > (FAILSAFE_MS * 1000ULL)) {
             if (cur_ch.load() != RESCUE_CH) {
@@ -153,54 +205,51 @@ static void runMaster(IRadio* dev) {
                 target_mcs.store(0);
                 dev->SetMonitorChannel(makeChan20(RESCUE_CH));
             }
-            continue;
-        }
-
-        uint32_t seq = rx_seq.load();
-        if (seq != last_sent_seq) {
-            last_sent_seq = seq;
-            uint8_t ch   = cur_ch.load();
-            uint8_t next = target_ch.load();
-            uint8_t mcs  = target_mcs.load();
-
-            SyncFrame ctrl{0x44455653, seq, last_rssi.load(), last_snr.load(), next, mcs};
-            sendRadiotapFrame(dev, 0, &ctrl, sizeof(ctrl)); // MCS 0 robuste pour contrôle
+        } else if ((now - last_sync_us) >= 10000) { // Trame de sync toutes les 10 ms
+            last_sync_us = now;
+            uint8_t ch = cur_ch.load(), next = target_ch.load(), mcs = target_mcs.load();
+            SyncFrame ctrl{PKT_TYPE_SYNC, 0x44455653, rx_seq.load(), last_rssi.load(), last_snr.load(), next, mcs};
+            sendRadiotapFrame(dev, true, 0, &ctrl, sizeof(ctrl)); // MCS 0 robuste
 
             if (next != ch) {
                 std::this_thread::sleep_for(std::chrono::microseconds(guard_us.load()));
                 cur_ch.store(next);
-                dev->FastRetune(next); // Bascule PLL rapide (20 MHz)
+                dev->FastRetune(next);
             }
         }
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
     }
     rx_thread.join();
 }
 
 // ==================== RÔLE ESCLAVE (Drone / Caméra) ====================
-static void runSlave(IRadio* dev) {
+static void runSlave(IRadio* dev, int tun_fd) {
     std::atomic<uint8_t>  cur_ch{149}, target_ch{149}, cur_mcs{2};
     std::atomic<uint64_t> last_ctrl_us{nowUs()};
-    std::array<uint8_t, 1200> video_buf{}; // Remplacer par votre lecture socket UDP 5600
-    video_buf.fill(0xAA);			
 
-    // Thread d'écoute des ordres de saut du Maître
     std::thread rx_thread([&]() {
         dev->StartRxLoop([&](const Packet& pkt) {
-            if (pkt.Data.size() < 24 + sizeof(SyncFrame)) return;
-            const auto* ctrl = reinterpret_cast<const SyncFrame*>(pkt.Data.data() + 24);
-            if (ctrl->magic == 0x44455653) {
-                last_ctrl_us.store(nowUs());
-                cur_mcs.store(ctrl->next_mcs);
-                target_ch.store(ctrl->next_ch);
+            if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX) return;
+            if (!matchLinkMac(pkt.Data, false)) return; // Rejette le trafic Wi-Fi voisin
+
+            const uint8_t* p = pkt.Data.data() + 24;
+            size_t plen = pkt.Data.size() - 24;
+
+            if (*p == PKT_TYPE_IP) {
+                size_t ret = write(tun_fd, p + 1, plen - 1); // Réinjection paquet IP (SSH) dans Linux
+            } else if (*p == PKT_TYPE_SYNC && plen >= sizeof(SyncFrame)) {
+                const auto* ctrl = reinterpret_cast<const SyncFrame*>(p);
+                if (ctrl->magic == 0x44455653) {
+                    last_ctrl_us.store(nowUs());
+                    cur_mcs.store(ctrl->next_mcs);
+                    target_ch.store(ctrl->next_ch);
+                }
             }
         });
     });
 
-    // Boucle principale TX vidéo + exécution du saut PLL
     while (true) {
-        uint8_t ch   = cur_ch.load();
-        uint8_t next = target_ch.load();
-
+        uint8_t ch = cur_ch.load(), next = target_ch.load();
         if (next != ch) {
             uint32_t g_us = ((ch <= 14) != (next <= 14)) ? 4500 : 3000;
             std::this_thread::sleep_for(std::chrono::microseconds(g_us));
@@ -212,47 +261,41 @@ static void runSlave(IRadio* dev) {
             cur_mcs.store(0);
             dev->SetMonitorChannel(makeChan20(RESCUE_CH));
         }
-        sendRadiotapFrame(dev, cur_mcs.load(), video_buf.data(), video_buf.size());
-        std::this_thread::sleep_for(std::chrono::microseconds(800));
+
+        forwardTunToRadio(tun_fd, dev, false, cur_mcs.load()); // Réponses SSH / données
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
     }
     rx_thread.join();
 }
 
 // ==================== POINT D'ENTRÉE ====================
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        std::printf("Usage: %s --master | --slave\n", *(argv + 0));
-        return 1;
-    }
+    if (argc < 2) { std::printf("Usage: %s --master | --slave\n", *(argv + 0)); return 1; }
     bool is_master = (std::strcmp(*(argv + 1), "--master") == 0);
+
+    int tun_fd = openTun("tun0");
+    if (tun_fd < 0) { std::perror("Erreur ouverture /dev/net/tun (lancer en root)"); return 1; }
 
     libusb_context* ctx = nullptr;
     libusb_init(&ctx);
     libusb_device_handle* h = libusb_open_device_with_vid_pid(ctx, USB_VID_ASUS, USB_PID_USB_AC56);
-    if (!h) {
-        std::fprintf(stderr, "Erreur : ASUS USB-AC56 (0b05:17d2) introuvable\n");
-        return 1;
-    }
+    if (!h) { std::fprintf(stderr, "Erreur : 0b05:17d2 introuvable\n"); return 1; }
 
     auto logger = std::make_shared<Logger>();
     std::shared_ptr<devourer::UsbDeviceLock> usb_lock;
     devourer::claim_interface_then_reset(h, 0, logger, false, usb_lock, "");
 
-    devourer::DeviceConfig cfg{};
     WiFiDriver driver(logger);
-    auto radio = driver.CreateRadio(h, ctx, usb_lock, cfg);
-    if (!radio) {
-        std::fprintf(stderr, "Erreur : CreateRadio a echoue\n");
-        return 1;
-    }
+    auto radio = driver.CreateRadio(h, ctx, usb_lock, {});
+    radio->InitWrite(makeChan20(149));
 
-    radio->InitWrite(makeChan20(149)); // Initialisation TX+RX sur Ch 149 (20 MHz)
-
-    if (is_master) runMaster(radio.get());
-    else           runSlave(radio.get());
+    if (is_master) runMaster(radio.get(), tun_fd);
+    else           runSlave(radio.get(), tun_fd);
 
     radio.reset();
+    close(tun_fd);
     libusb_close(h);
     libusb_exit(ctx);
     return 0;
 }
+
