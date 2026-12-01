@@ -39,7 +39,7 @@ ssh pprz@10.0.0.2
 constexpr uint16_t USB_VID  = 0x0b05;
 constexpr uint16_t USB_PID  = 0x17d2;
 constexpr uint8_t  CHAN_5G  = 149;
-constexpr uint16_t FPV_PORT = 5600;       // Port UDP FPV H.265 (GStreamer / mpv)
+constexpr uint16_t FPV_PORT = 5600;       // Port UDP FPV H.265
 constexpr uint32_t HB_MAGIC = 0x48425431; // "HBT1"
 
 constexpr std::array<uint8_t, 4> SAFE_CHANS = {149, 36, 100, 6};
@@ -136,9 +136,9 @@ public:
         radio_  = driver_->CreateRadio(handle_, nullptr, usb_lock_);
         if (!radio_) return false;
 
-        // En-tête rate-less + débit MCS5/20/SGI (57.8 Mbps, 2 antennes CDD) pour H.265 fluide
+        // MCS3/20/SGI (28.9 Mbps 16-QAM, 2 antennes CDD) : zéro perte sur les trames clés H.265
         rtap_hdr = {0x00, 0x00, 0x0a, 0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x00};
-        radio_->SetTxMode(devourer::parse_tx_mode_str("MCS5/20/SGI"));
+        radio_->SetTxMode(devourer::parse_tx_mode_str("MCS3/20/SGI"));
         radio_->InitWrite(SelectedChannel{CHAN_5G, 0, CHANNEL_WIDTH_20});
         if (auto* rtl = dynamic_cast<IRtlRadio*>(radio_.get())) rtl->SetCcaGates(true, true);
 
@@ -151,9 +151,13 @@ public:
         return true;
     }
 
-    void send_prebuilt(const uint8_t* frame, size_t total_len) {
+    void send_batch(const std::vector<TxPacketView>& views) {
         std::lock_guard<std::mutex> lk(tx_mtx_);
-        try { if (radio_->send_packet(frame, total_len)) tx_ok_cnt++; } catch (const std::exception&) {}
+        try {
+            size_t ok = radio_->send_packets(views.data(), views.size());
+            tx_ok_cnt += static_cast<uint32_t>(ok);
+            fpv_pkts  += static_cast<uint32_t>(ok);
+        } catch (const std::exception&) {}
     }
 
     void send_ctrl(PktType type, const void* data, size_t len) {
@@ -165,7 +169,8 @@ public:
             buf.insert(buf.end(), reinterpret_cast<uint8_t*>(&m), reinterpret_cast<uint8_t*>(&m) + 4);
         }
         buf.insert(buf.end(), static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + len);
-        send_prebuilt(buf.data(), buf.size());
+        std::lock_guard<std::mutex> lk(tx_mtx_);
+        try { if (radio_->send_packet(buf.data(), buf.size())) tx_ok_cnt++; } catch (const std::exception&) {}
     }
 
     void switch_channel(uint8_t new_chan) {
@@ -227,7 +232,7 @@ int main(int argc, char** argv) {
     if (tun_fd < 0) return 1;
 
     int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
-    int rcv_buf = 2 * 1024 * 1024; // Tampon UDP 2 Mo pour absorber les trames clés H.265
+    int rcv_buf = 2 * 1024 * 1024;
     setsockopt(udp_fd, SOL_SOCKET, SO_RCVBUF, &rcv_buf, sizeof(rcv_buf));
     setsockopt(udp_fd, SOL_SOCKET, SO_SNDBUF, &rcv_buf, sizeof(rcv_buf));
 
@@ -257,19 +262,38 @@ int main(int argc, char** argv) {
         }
     });
 
+    // Thread FPV zéro-copie par lots (recvmmsg -> send_packets)
     std::thread fpv_thread([&]() {
         if (is_master) return;
-        std::vector<uint8_t> zc_buf = engine.rtap_hdr;
-        zc_buf.insert(zc_buf.end(), MAC_HEADER.begin(), MAC_HEADER.end());
-        zc_buf.push_back(PKT_FPV_UDP);
+        constexpr size_t BATCH = 8, MAX_UDP = 1400;
+        std::vector<uint8_t> prefix = engine.rtap_hdr;
+        prefix.insert(prefix.end(), MAC_HEADER.begin(), MAC_HEADER.end());
+        prefix.push_back(PKT_FPV_UDP);
         uint32_t m = HB_MAGIC;
-        zc_buf.insert(zc_buf.end(), reinterpret_cast<uint8_t*>(&m), reinterpret_cast<uint8_t*>(&m) + 4);
-        const size_t hdr_len = zc_buf.size();
-        zc_buf.resize(hdr_len + 1450);
+        prefix.insert(prefix.end(), reinterpret_cast<uint8_t*>(&m), reinterpret_cast<uint8_t*>(&m) + 4);
+        const size_t hlen = prefix.size();
+
+        std::array<std::vector<uint8_t>, BATCH> bufs;
+        std::array<iovec, BATCH> iovs{};
+        std::array<mmsghdr, BATCH> msgs{};
+        for (size_t i = 0; i < BATCH; ++i) {
+            bufs.at(i) = prefix;
+            bufs.at(i).resize(hlen + MAX_UDP);
+            iovs.at(i).iov_base = bufs.at(i).data() + hlen;
+            iovs.at(i).iov_len  = MAX_UDP;
+            msgs.at(i).msg_hdr.msg_iov    = &iovs.at(i);
+            msgs.at(i).msg_hdr.msg_iovlen = 1;
+        }
 
         while (running) {
-            ssize_t n = recv(udp_fd, zc_buf.data() + hdr_len, 1450, 0);
-            if (n > 0) { engine.send_prebuilt(zc_buf.data(), hdr_len + static_cast<size_t>(n)); engine.fpv_pkts++; }
+            int cnt = recvmmsg(udp_fd, msgs.data(), BATCH, MSG_WAITFORONE, nullptr);
+            if (cnt > 0) {
+                std::vector<TxPacketView> views;
+                views.reserve(cnt);
+                for (int i = 0; i < cnt; ++i)
+                    views.push_back({bufs.at(i).data(), hlen + msgs.at(i).msg_len});
+                engine.send_batch(views);
+            }
         }
     });
 
