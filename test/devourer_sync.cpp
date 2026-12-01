@@ -84,6 +84,12 @@ public:
     }
 };
 
+static uint32_t channelToMhz(uint8_t ch) {
+    if (ch == 14) return 2484;
+    if (ch >= 1 && ch <= 13) return 2407 + (static_cast<uint32_t>(ch) * 5);
+    return 5000 + (static_cast<uint32_t>(ch) * 5);
+}
+
 static int openTun(const char* dev_name) {
     struct ifreq ifr{};
     int fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
@@ -102,7 +108,6 @@ static SelectedChannel makeChan20(uint8_t ch) {
     return sc;
 }
 
-// Envoi Radiotap + 802.11 avec filtrage MAC (20 MHz, MCS 0..3 sur 2 antennes, SGI 400 ns)
 static void sendRadiotapFrame(IRadio* dev, bool is_master, uint8_t mcs, const void* payload, size_t len) {
     std::array<uint8_t, 1600> buf{};
     const std::array<uint8_t, 13> rtap = {
@@ -112,14 +117,11 @@ static void sendRadiotapFrame(IRadio* dev, bool is_master, uint8_t mcs, const vo
     std::array<uint8_t, 24> hdr80211{};
     hdr80211.at(0) = 0x08;
     hdr80211.at(1) = 0x01;
-
     std::memcpy(hdr80211.data() + 4, LINK_BSSID.data(), 6);
-    hdr80211.at(9) = is_master ? 0x02 : 0x01; // Dest : 0x02 = Esclave, 0x01 = Maître
-
+    hdr80211.at(9) = is_master ? 0x02 : 0x01;
     std::memcpy(hdr80211.data() + 10, LINK_BSSID.data(), 6);
-    hdr80211.at(15) = is_master ? 0x01 : 0x02; // Src
-
-    std::memcpy(hdr80211.data() + 16, LINK_BSSID.data(), 6); // BSSID
+    hdr80211.at(15) = is_master ? 0x01 : 0x02;
+    std::memcpy(hdr80211.data() + 16, LINK_BSSID.data(), 6);
 
     size_t total = rtap.size() + hdr80211.size() + len;
     if (total > buf.size()) return;
@@ -150,13 +152,6 @@ static void forwardTunToRadio(int tun_fd, IRadio* dev, bool is_master, uint8_t m
     }
 }
 
-// Convertit un numéro de canal IEEE (2.4 GHz ou 5 GHz) en fréquence centrale (MHz)
-static uint32_t channelToMhz(uint8_t ch) {
-    if (ch == 14) return 2484;
-    if (ch >= 1 && ch <= 13) return 2407 + (static_cast<uint32_t>(ch) * 5);
-    return 5000 + (static_cast<uint32_t>(ch) * 5); // Bande 5 GHz (ex: Ch 149 -> 5745 MHz)
-}
-
 // ==================== RÔLE MAÎTRE (Station au sol) ====================
 static void runMaster(IRadio* dev, int tun_fd) {
     BestChannelEngine engine;
@@ -165,16 +160,20 @@ static void runMaster(IRadio* dev, int tun_fd) {
     std::atomic<int8_t>   last_rssi{-70}, last_snr{15};
     std::atomic<uint64_t> last_rx_us{nowUs()};
 
+    std::printf("[MASTER] Demarrage sur Ch %u (%u MHz - 20 MHz SGI 2x2)\n",
+                cur_ch.load(), channelToMhz(cur_ch.load()));
+    std::fflush(stdout);
+
     std::thread rx_thread([&]() {
         dev->StartRxLoop([&](const Packet& pkt) {
             if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX) return;
-            if (!matchLinkMac(pkt.Data, true)) return; // Rejette le trafic Wi-Fi voisin
+            if (!matchLinkMac(pkt.Data, true)) return;
 
             const uint8_t* p = pkt.Data.data() + 24;
             size_t plen = pkt.Data.size() - 24;
 
             if (*p == PKT_TYPE_IP) {
-                size_t ret = write(tun_fd, p + 1, plen - 1); // Réinjection paquet IP (SSH) dans Linux
+                size_t ret = write(tun_fd, p + 1, plen - 1);
                 last_rx_us.store(nowUs());
 
                 int8_t rssi = static_cast<int8_t>(std::max(*(pkt.RxAtrib.rssi + 0), *(pkt.RxAtrib.rssi + 1))) - 100;
@@ -196,32 +195,34 @@ static void runMaster(IRadio* dev, int tun_fd) {
         });
     });
 
-    std::printf("[MASTER] Demarrage sur Ch %u (%u MHz - 20 MHz SGI)\n", cur_ch.load(), channelToMhz(cur_ch.load()));
     uint64_t last_sync_us = 0;
     while (true) {
         uint64_t now = nowUs();
-        forwardTunToRadio(tun_fd, dev, true, target_mcs.load()); // Trafic SSH sortant
+        forwardTunToRadio(tun_fd, dev, true, target_mcs.load());
 
         if ((now - last_rx_us.load()) > (FAILSAFE_MS * 1000ULL)) {
             if (cur_ch.load() != RESCUE_CH) {
-                cur_ch.store(RESCUE_CH);
+                uint8_t old_ch = cur_ch.exchange(RESCUE_CH);
                 target_ch.store(RESCUE_CH);
                 target_mcs.store(0);
                 dev->SetMonitorChannel(makeChan20(RESCUE_CH));
-		std::printf("[MASTER] Failsafe -> Bascule sur Ch %u (%u MHz)\n", RESCUE_CH, channelToMhz(RESCUE_CH));
+                std::printf("[MASTER] FAILSAFE : Ch %u (%u MHz) -> Ch %u (%u MHz) | MCS=0\n",
+                            old_ch, channelToMhz(old_ch), RESCUE_CH, channelToMhz(RESCUE_CH));
+                std::fflush(stdout);
             }
-        } else if ((now - last_sync_us) >= 10000) { // Trame de sync toutes les 10 ms
+        } else if ((now - last_sync_us) >= 50000) {
             last_sync_us = now;
             uint8_t ch = cur_ch.load(), next = target_ch.load(), mcs = target_mcs.load();
             SyncFrame ctrl{PKT_TYPE_SYNC, 0x44455653, rx_seq.load(), last_rssi.load(), last_snr.load(), next, mcs};
-            sendRadiotapFrame(dev, true, 0, &ctrl, sizeof(ctrl)); // MCS 0 robuste
+            sendRadiotapFrame(dev, true, 0, &ctrl, sizeof(ctrl));
 
             if (next != ch) {
                 std::this_thread::sleep_for(std::chrono::microseconds(guard_us.load()));
                 cur_ch.store(next);
                 dev->FastRetune(next);
-		std::printf("[MASTER] Saut synchro -> Ch %u (%u MHz) | MCS=%u | RSSI=%d dBm SNR=%d dB\n",
-                  next, channelToMhz(next), mcs, last_rssi.load(), last_snr.load());
+                std::printf("[MASTER] SAUT SYNCHRO : Ch %u (%u MHz) -> Ch %u (%u MHz) | MCS=%u | RSSI=%d dBm SNR=%d dB\n",
+                            ch, channelToMhz(ch), next, channelToMhz(next), mcs, last_rssi.load(), last_snr.load());
+                std::fflush(stdout);
             }
         }
         std::this_thread::sleep_for(std::chrono::microseconds(500));
@@ -234,16 +235,20 @@ static void runSlave(IRadio* dev, int tun_fd) {
     std::atomic<uint8_t>  cur_ch{149}, target_ch{149}, cur_mcs{2};
     std::atomic<uint64_t> last_ctrl_us{nowUs()};
 
+    std::printf("[SLAVE] Demarrage sur Ch %u (%u MHz - 20 MHz SGI 2x2)\n",
+                cur_ch.load(), channelToMhz(cur_ch.load()));
+    std::fflush(stdout);
+
     std::thread rx_thread([&]() {
         dev->StartRxLoop([&](const Packet& pkt) {
             if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX) return;
-            if (!matchLinkMac(pkt.Data, false)) return; // Rejette le trafic Wi-Fi voisin
+            if (!matchLinkMac(pkt.Data, false)) return;
 
             const uint8_t* p = pkt.Data.data() + 24;
             size_t plen = pkt.Data.size() - 24;
 
             if (*p == PKT_TYPE_IP) {
-                size_t ret = write(tun_fd, p + 1, plen - 1); // Réinjection paquet IP (SSH) dans Linux
+                size_t ret = write(tun_fd, p + 1, plen - 1);
             } else if (*p == PKT_TYPE_SYNC && plen >= sizeof(SyncFrame)) {
                 const auto* ctrl = reinterpret_cast<const SyncFrame*>(p);
                 if (ctrl->magic == 0x44455653) {
@@ -255,7 +260,6 @@ static void runSlave(IRadio* dev, int tun_fd) {
         });
     });
 
-    std::printf("[SLAVE] Demarrage sur Ch %u (%u MHz - 20 MHz SGI)\n", cur_ch.load(), channelToMhz(cur_ch.load()));
     while (true) {
         uint8_t ch = cur_ch.load(), next = target_ch.load();
         if (next != ch) {
@@ -263,17 +267,20 @@ static void runSlave(IRadio* dev, int tun_fd) {
             std::this_thread::sleep_for(std::chrono::microseconds(g_us));
             cur_ch.store(next);
             dev->FastRetune(next);
-	    std::printf("[SLAVE] Saut synchro -> Ch %u (%u MHz) | MCS=%u\n",
-              next, channelToMhz(next), cur_mcs.load());
+            std::printf("[SLAVE] SAUT SYNCHRO : Ch %u (%u MHz) -> Ch %u (%u MHz) | MCS=%u\n",
+                        ch, channelToMhz(ch), next, channelToMhz(next), cur_mcs.load());
+            std::fflush(stdout);
         } else if ((nowUs() - last_ctrl_us.load()) > (FAILSAFE_MS * 1000ULL) && ch != RESCUE_CH) {
             cur_ch.store(RESCUE_CH);
             target_ch.store(RESCUE_CH);
             cur_mcs.store(0);
             dev->SetMonitorChannel(makeChan20(RESCUE_CH));
-	    std::printf("[SLAVE] Failsafe -> Bascule sur Ch %u (%u MHz)\n", RESCUE_CH, channelToMhz(RESCUE_CH));
+            std::printf("[SLAVE] FAILSAFE : Ch %u (%u MHz) -> Ch %u (%u MHz) | MCS=0\n",
+                        ch, channelToMhz(ch), RESCUE_CH, channelToMhz(RESCUE_CH));
+            std::fflush(stdout);
         }
 
-        forwardTunToRadio(tun_fd, dev, false, cur_mcs.load()); // Réponses SSH / données
+        forwardTunToRadio(tun_fd, dev, false, cur_mcs.load());
         std::this_thread::sleep_for(std::chrono::microseconds(500));
     }
     rx_thread.join();
@@ -293,6 +300,7 @@ int main(int argc, char** argv) {
     if (!h) { std::fprintf(stderr, "Erreur : 0b05:17d2 introuvable\n"); return 1; }
 
     auto logger = std::make_shared<Logger>();
+    logger->set_level(Logger::Level::Warn);
     std::shared_ptr<devourer::UsbDeviceLock> usb_lock;
     devourer::claim_interface_then_reset(h, 0, logger, false, usb_lock, "");
 
