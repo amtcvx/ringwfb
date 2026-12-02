@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 #chmod +xultrascan_json_ui.py
+#./ultrascan_json_ui.py ./ultrascan_json
 
 import sys
 import json
