@@ -16,9 +16,13 @@ gst-launch-1.0 -e videotestsrc is-live=true pattern=ball ! \
   udpsink host=127.0.0.1 port=5600 sync=false
 
 */
+/*
+g++ -std=c++20 -O3 -march=native -flto ultrascan_tx.cpp -I../devourer/src -L../devourer/build -ldevourer -lusb-1.0 -lpthread -o ultrascan_tx
+*/
 #include <iostream>
 #include <array>
 #include <vector>
+#include <deque>
 #include <cstring>
 #include <memory>
 #include <algorithm>
@@ -73,6 +77,12 @@ struct ScanResult {
     int channel;
     float score;
     float total_cost;
+};
+
+struct DelayedPacket {
+    std::chrono::steady_clock::time_point send_at;
+    size_t len;
+    std::array<uint8_t, 1600> data;
 };
 
 struct UsbSession {
@@ -160,8 +170,11 @@ int main() {
     tx_mode.ldpc = true;
     tx_mode.stbc = true;
     dev->SetTxMode(tx_mode);
-    // Socket UDP local en écoute sur le port 5600
+    // Socket UDP local avec tampon 1 Mo pour absorber les rafales IDR
     int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int rcvbuf = 1024 * 1024;
+    setsockopt(udp_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -170,16 +183,18 @@ int main() {
         std::cerr << "Erreur bind UDP port " << UDP_VIDEO_PORT << "\n";
         return 1;
     }
-    timeval tv{0, 10000};
+    // Timeout très court (1 ms) pour purger la file de retransmission 8 ms
+    timeval tv{0, 1000};
     setsockopt(udp_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     std::mutex radio_mtx;
     std::atomic<uint64_t> tx_packets{0};
     std::atomic<uint64_t> tx_bytes{0};
 
-    // Thread dédié à l'injection radio haute priorité avec double envoi de sécurité
+    // Thread TX : 1ère émission immédiate + 2ème émission décalée de 8 ms (hors saut PLL)
     std::thread tx_thread([&]() {
-        std::array<uint8_t, 2048> frame_buf{};
+        std::array<uint8_t, 1600> frame_buf{};
+        std::deque<DelayedPacket> retry_queue;
         RadiotapHeader rtap{};
         Ieee80211Header dot11{};
         uint16_t seq_num = 0;
@@ -188,29 +203,45 @@ int main() {
         std::memcpy(frame_buf.data(), &rtap, sizeof(RadiotapHeader));
 
         while (g_running.load(std::memory_order_relaxed)) {
+            auto now = std::chrono::steady_clock::now();
+
+            // 1. Envoi des copies décalées de 8 ms arrivées à échéance
+            while (!retry_queue.empty() && retry_queue.front().send_at <= now) {
+                auto& item = retry_queue.front();
+                dot11.seq_ctrl = (seq_num++ & 0x0FFF) << 4;
+                std::memcpy(item.data.data() + sizeof(RadiotapHeader), &dot11, sizeof(Ieee80211Header));
+                {
+                    std::lock_guard<std::mutex> lk(radio_mtx);
+                    if (dev->send_packet(item.data.data(), item.len)) {
+                        tx_packets.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                retry_queue.pop_front();
+            }
+
+            // 2. Réception d'un nouveau paquet UDP
             ssize_t n = recv(udp_fd, frame_buf.data() + hdr_size, frame_buf.size() - hdr_size, 0);
             if (n <= 0) continue;
 
             const size_t total_len = hdr_size + static_cast<size_t>(n);
+            dot11.seq_ctrl = (seq_num++ & 0x0FFF) << 4;
+            std::memcpy(frame_buf.data() + sizeof(RadiotapHeader), &dot11, sizeof(Ieee80211Header));
 
             {
                 std::lock_guard<std::mutex> lk(radio_mtx);
-
-                // 1ère émission
-                dot11.seq_ctrl = (seq_num++ & 0x0FFF) << 4;
-                std::memcpy(frame_buf.data() + sizeof(RadiotapHeader), &dot11, sizeof(Ieee80211Header));
                 if (dev->send_packet(frame_buf.data(), total_len)) {
                     tx_packets.fetch_add(1, std::memory_order_relaxed);
                     tx_bytes.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
                 }
+            }
 
-                // 2ème émission de sécurité (absorbe les micro-sauts de sonde TDM)
-                precise_wait_us(150);
-                dot11.seq_ctrl = (seq_num++ & 0x0FFF) << 4;
-                std::memcpy(frame_buf.data() + sizeof(RadiotapHeader), &dot11, sizeof(Ieee80211Header));
-                if (dev->send_packet(frame_buf.data(), total_len)) {
-                    tx_packets.fetch_add(1, std::memory_order_relaxed);
-                }
+            // Mise en file de la copie de sécurité à +8 ms (hors de toute sonde de 5 ms)
+            if (retry_queue.size() < 256) {
+                DelayedPacket dp{};
+                dp.send_at = std::chrono::steady_clock::now() + 8ms;
+                dp.len = total_len;
+                std::memcpy(dp.data.data(), frame_buf.data(), total_len);
+                retry_queue.push_back(std::move(dp));
             }
         }
     });
@@ -240,13 +271,12 @@ int main() {
         state[i] = ScanResult{channels[i], 0.0f, 0.0f};
     }
 
-    std::cout << "TX UDP :" << UDP_VIDEO_PORT << " (FEC 2x) + Micro-scan TDM actifs (Ctrl+C pour arreter)...\n";
+    std::cout << "TX UDP :" << UDP_VIDEO_PORT << " (FEC differe 8ms) + Micro-scan TDM actifs (Ctrl+C pour arreter)...\n";
 
     size_t probe_idx = 0;
     uint64_t step = 0;
 
     while (g_running.load(std::memory_order_relaxed)) {
-        // Sonde toutes les 150 ms (~98% du temps d'antenne pour la vidéo)
         std::this_thread::sleep_for(150ms);
         if (!g_running.load(std::memory_order_relaxed)) break;
 
@@ -279,7 +309,6 @@ int main() {
         probe_idx = (probe_idx + 1) % NUM_5G_CHANNELS;
         step++;
 
-        // Toutes les 25 sondes (~3.75 s), affiche l'état TX + Top 3 canaux libres
         if (probe_idx == 0) {
             std::array<ScanResult, NUM_5G_CHANNELS> results = state;
             for (size_t i = 0; i < NUM_5G_CHANNELS; ++i) {
