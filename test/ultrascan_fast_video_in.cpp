@@ -7,9 +7,6 @@ gst-launch-1.0 -e udpsrc port=5600 caps="application/x-rtp,media=video,clock-rat
   rtpjitterbuffer latency=15 drop-on-latency=true ! \
   rtph265depay ! h265parse ! avdec_h265 ! autovideosink sync=false
 
-gst-launch-1.0 -e udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
-  rtph265depay ! h265parse ! avdec_h265 ! autovideosink sync=false
-
 */
 #include <iostream>
 #include <array>

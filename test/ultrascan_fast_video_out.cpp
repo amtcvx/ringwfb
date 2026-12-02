@@ -13,10 +13,6 @@ gst-launch-1.0 -e videotestsrc is-live=true pattern=ball ! \
 
   x265enc tune=zerolatency speed-preset=ultrafast bitrate=3000 key-int-max=15 option-string="repeat-headers=1" ! \
   rtph265pay config-interval=-1 pt=96 mtu=1350 ! \
-
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=3000 key-int-max=30 ! \
-  rtph265pay config-interval=1 pt=96 mtu=1350 ! \
-
   udpsink host=127.0.0.1 port=5600 sync=false
 
 */
@@ -48,6 +44,7 @@ using namespace std::chrono_literals;
 
 constexpr size_t NUM_5G_CHANNELS = 25;
 constexpr int64_t PLL_SETTLE_US = 300;
+constexpr int64_t PLL_RETURN_SETTLE_US = 600;
 constexpr int64_t DWELL_TIME_US = 2000;
 constexpr uint16_t UDP_VIDEO_PORT = 5600;
 
@@ -180,7 +177,7 @@ int main() {
     std::atomic<uint64_t> tx_packets{0};
     std::atomic<uint64_t> tx_bytes{0};
 
-    // Thread dédié à l'injection radio haute priorité des paquets UDP reçus
+    // Thread dédié à l'injection radio haute priorité avec double envoi de sécurité
     std::thread tx_thread([&]() {
         std::array<uint8_t, 2048> frame_buf{};
         RadiotapHeader rtap{};
@@ -194,14 +191,25 @@ int main() {
             ssize_t n = recv(udp_fd, frame_buf.data() + hdr_size, frame_buf.size() - hdr_size, 0);
             if (n <= 0) continue;
 
-            dot11.seq_ctrl = (seq_num++ & 0x0FFF) << 4;
-            std::memcpy(frame_buf.data() + sizeof(RadiotapHeader), &dot11, sizeof(Ieee80211Header));
+            const size_t total_len = hdr_size + static_cast<size_t>(n);
 
             {
                 std::lock_guard<std::mutex> lk(radio_mtx);
-                if (dev->send_packet(frame_buf.data(), hdr_size + static_cast<size_t>(n))) {
+
+                // 1ère émission
+                dot11.seq_ctrl = (seq_num++ & 0x0FFF) << 4;
+                std::memcpy(frame_buf.data() + sizeof(RadiotapHeader), &dot11, sizeof(Ieee80211Header));
+                if (dev->send_packet(frame_buf.data(), total_len)) {
                     tx_packets.fetch_add(1, std::memory_order_relaxed);
                     tx_bytes.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+                }
+
+                // 2ème émission de sécurité (absorbe les micro-sauts de sonde TDM)
+                precise_wait_us(150);
+                dot11.seq_ctrl = (seq_num++ & 0x0FFF) << 4;
+                std::memcpy(frame_buf.data() + sizeof(RadiotapHeader), &dot11, sizeof(Ieee80211Header));
+                if (dev->send_packet(frame_buf.data(), total_len)) {
+                    tx_packets.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
@@ -232,12 +240,13 @@ int main() {
         state[i] = ScanResult{channels[i], 0.0f, 0.0f};
     }
 
-    std::cout << "TX UDP :" << UDP_VIDEO_PORT << " + Micro-scan TDM actifs (Ctrl+C pour arreter)...\n";
+    std::cout << "TX UDP :" << UDP_VIDEO_PORT << " (FEC 2x) + Micro-scan TDM actifs (Ctrl+C pour arreter)...\n";
 
     size_t probe_idx = 0;
     uint64_t step = 0;
 
     while (g_running.load(std::memory_order_relaxed)) {
+        // Sonde toutes les 150 ms (~98% du temps d'antenne pour la vidéo)
         std::this_thread::sleep_for(150ms);
         if (!g_running.load(std::memory_order_relaxed)) break;
 
@@ -254,10 +263,10 @@ int main() {
             precise_wait_us(DWELL_TIME_US);
             e = rtl->GetRxEnergy(true);
 
-            // Retour immédiat sur le canal vidéo actif
+            // Retour immédiat sur le canal vidéo actif avec stabilisation PLL complète
             if (probe_ch != cur_ch) {
                 rtl->FastRetune(cur_ch, true);
-                precise_wait_us(PLL_SETTLE_US);
+                precise_wait_us(PLL_RETURN_SETTLE_US);
             }
         }
 
@@ -270,7 +279,7 @@ int main() {
         probe_idx = (probe_idx + 1) % NUM_5G_CHANNELS;
         step++;
 
-        // Toutes les 25 sondes (~1 seconde), affiche l'état TX + Top 3 canaux libres
+        // Toutes les 25 sondes (~3.75 s), affiche l'état TX + Top 3 canaux libres
         if (probe_idx == 0) {
             std::array<ScanResult, NUM_5G_CHANNELS> results = state;
             for (size_t i = 0; i < NUM_5G_CHANNELS; ++i) {
@@ -286,10 +295,10 @@ int main() {
                 [](const auto& a, const auto& b) { return a.total_cost < b.total_cost; });
 
             uint64_t pkts = tx_packets.exchange(0);
-            uint64_t kbps = (tx_bytes.exchange(0) * 8) / 1000;
+            uint64_t kbps = (tx_bytes.exchange(0) * 8) / 3750;
 
             std::cout << "[TX CH" << static_cast<int>(cur_ch)
-                      << " | " << pkts << " pkt/s | " << kbps << " kbps] Top 3 : ";
+                      << " | " << (pkts / 4) << " pkt/s | " << kbps << " kbps] Top 3 : ";
             for (size_t i = 0; i < 3; ++i) {
                 std::cout << "CH" << results[i].channel
                           << "(c=" << static_cast<int>(std::round(results[i].total_cost)) << ") ";
