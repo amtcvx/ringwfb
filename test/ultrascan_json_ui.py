@@ -16,7 +16,6 @@ GREEN = "\033[92m"
 YELLOW = "\033[93m"
 RED = "\033[91m"
 CYAN = "\033[96m"
-BLUE = "\033[94m"
 CLEAR_SCREEN = "\033[2J\033[H"
 HIDE_CURSOR = "\033[?25l"
 SHOW_CURSOR = "\033[?25h"
@@ -28,11 +27,11 @@ def color_for_cost(cost: float) -> str:
         return YELLOW
     return RED
 
-def render_bar(score: float, ema: float, max_val: float = 250.0, width: int = 28) -> str:
+def render_bar(score: float, ema: float, max_val: float = 250.0, width: int = 20) -> str:
     val = max(score, ema)
     filled = int(min(width, round((val / max_val) * width)))
     empty = width - filled
-    
+
     if val < 30:
         col = GREEN
     elif val < 100:
@@ -40,8 +39,7 @@ def render_bar(score: float, ema: float, max_val: float = 250.0, width: int = 28
     else:
         col = RED
 
-    bar = f"{col}{'█' * filled}{DIM}{'░' * empty}{RESET}"
-    return bar
+    return f"{col}{'█' * filled}{DIM}{'░' * empty}{RESET}"
 
 def render_frame(data: dict):
     cycle = data.get("cycle", 0)
@@ -54,37 +52,41 @@ def render_frame(data: dict):
     # Échelle dynamique douce pour garder une bonne lisibilité
     peak = max([max(c["score"], c["ema"]) for c in channels] + [120.0])
 
-    out = ["\033[H"]  # Retour curseur en haut à gauche sans scintillement
-    out.append(f"{BOLD}{CYAN}=== OPENIPC ULTRASCAN 20 MHz ==={RESET}  "
-               f"Cycle: {BOLD}#{cycle}{RESET} ({mode}) | "
-               f"Temps: {BOLD}{elapsed} ms{RESET} | "
-               f"Meilleur: {BOLD}{GREEN}CH{best_ch}{RESET}\033[K\n")
+    out = ["\033[H"]  # Positionnement en haut à gauche sans scintillement
+    out.append(
+        f"{BOLD}{CYAN}=== OPENIPC ULTRASCAN 20 MHz ==={RESET}  "
+        f"Cycle: {BOLD}#{cycle}{RESET} ({mode}) | "
+        f"Temps: {BOLD}{elapsed} ms{RESET} | "
+        f"Meilleur: {BOLD}{GREEN}CH{best_ch}{RESET}\033[K\n"
+    )
 
-    # Ligne Top 5
+    # Bandeau Top 5
     top_str = "  ".join(
         f"{color_for_cost(t['cost'])}{BOLD}CH{t['ch']}{RESET}(c={t['cost']:.0f},s={t['score']})"
         for t in top5
     )
     out.append(f"Top 5 : {top_str}\033[K\n")
-    out.append(f"{DIM}{'─' * 88}{RESET}\033[K\n")
+    out.append(f"{DIM}{'─' * 94}{RESET}\033[K\n")
 
     ch_2g = [c for c in channels if c["ch"] <= 14]
     ch_5g = [c for c in channels if c["ch"] > 14]
 
-    # Affichage côte à côte : 2.4 GHz à gauche, 5 GHz à droite
+    # Largeur visuelle strictement fixe de 40 caractères pour la colonne de gauche
+    LEFT_WIDTH = 40
     rows = max(len(ch_2g), len(ch_5g))
-    out.append(f"{BOLD}{'2.4 GHz (CH 1-13)':<42} │ {'5 GHz (CH 36-165)'}{RESET}\033[K\n")
+    out.append(f"{BOLD}{'2.4 GHz (CH 1-13)':<{LEFT_WIDTH}} │ {'5 GHz (CH 36-165)'}{RESET}\033[K\n")
 
     for i in range(rows):
-        # Colonne gauche : 2.4 GHz
+        # Colonne gauche : 2.4 GHz (toujours exactement 40 caractères visibles)
         if i < len(ch_2g):
             c2 = ch_2g[i]
             star2 = f"{GREEN}★{RESET}" if c2["ch"] == best_ch else " "
             bar2 = render_bar(c2["score"], c2["ema"], max_val=peak, width=18)
             col2 = color_for_cost(c2["cost"])
-            left = f"{star2}CH{c2['ch']:<3} {bar2} {col2}c={c2['cost']:>4.0f}{RESET} s={c2['score']:<3}"
+            # 1 (star) + 5 (CHxx ) + 1 + 18 (bar) + 1 + 6 (c=xxxx) + 1 + 7 (s=xxxxx) = 40
+            left = f"{star2}CH{c2['ch']:<3} {bar2} {col2}c={c2['cost']:>4.0f}{RESET} s={c2['score']:<5}"
         else:
-            left = " " * 42
+            left = " " * LEFT_WIDTH
 
         # Colonne droite : 5 GHz
         if i < len(ch_5g):
@@ -92,15 +94,17 @@ def render_frame(data: dict):
             star5 = f"{GREEN}★{RESET}" if c5["ch"] == best_ch else " "
             bar5 = render_bar(c5["score"], c5["ema"], max_val=peak, width=22)
             col5 = color_for_cost(c5["cost"])
-            right = f"{star5}CH{c5['ch']:<3} ({c5['freq']}) {bar5} {col5}c={c5['cost']:>4.0f}{RESET} s={c5['score']:<3}"
+            right = f"{star5}CH{c5['ch']:<3} ({c5['freq']}) {bar5} {col5}c={c5['cost']:>4.0f}{RESET} s={c5['score']:<5}"
         else:
             right = ""
 
         out.append(f"{left} │ {right}\033[K\n")
 
-    out.append(f"{DIM}{'─' * 88}\n"
-               f"Légende : {GREEN}█ Libre (c<30){RESET}  {YELLOW}█ Modéré (30-100){RESET}  "
-               f"{RED}█ Saturé (>100){RESET}  |  Ctrl+C pour quitter{RESET}\033[K")
+    out.append(
+        f"{DIM}{'─' * 94}\n"
+        f"Légende : {GREEN}█ Libre (c<30){RESET}  {YELLOW}█ Modéré (30-100){RESET}  "
+        f"{RED}█ Saturé (>100){RESET}  |  Ctrl+C pour quitter{RESET}\033[K"
+    )
 
     sys.stdout.write("".join(out))
     sys.stdout.flush()
