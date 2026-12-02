@@ -11,8 +11,12 @@ gst-launch-1.0 v4l2src device=/dev/video0 ! \
 gst-launch-1.0 -e videotestsrc is-live=true pattern=ball ! \
   video/x-raw,width=1280,height=720,framerate=30/1,format=I420 ! \
 
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=3000 key-int-max=15 option-string="repeat-headers=1" ! \
+  rtph265pay config-interval=-1 pt=96 mtu=1350 ! \
+
   x265enc tune=zerolatency speed-preset=ultrafast bitrate=3000 key-int-max=30 ! \
   rtph265pay config-interval=1 pt=96 mtu=1350 ! \
+
   udpsink host=127.0.0.1 port=5600 sync=false
 
 */
@@ -234,7 +238,7 @@ int main() {
     uint64_t step = 0;
 
     while (g_running.load(std::memory_order_relaxed)) {
-        std::this_thread::sleep_for(40ms);
+        std::this_thread::sleep_for(150ms);
         if (!g_running.load(std::memory_order_relaxed)) break;
 
         int probe_ch = channels[probe_idx];

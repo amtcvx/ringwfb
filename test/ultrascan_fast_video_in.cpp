@@ -4,6 +4,10 @@ g++ -std=c++20 -O3 -march=native -flto ultrascan_fast_video_in.cpp -I../devourer
 ./ultrascan_fast_video_in
 
 gst-launch-1.0 -e udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
+  rtpjitterbuffer latency=15 drop-on-latency=true ! \
+  rtph265depay ! h265parse ! avdec_h265 ! autovideosink sync=false
+
+gst-launch-1.0 -e udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
   rtph265depay ! h265parse ! avdec_h265 ! autovideosink sync=false
 
 */
