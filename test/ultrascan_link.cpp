@@ -64,7 +64,7 @@ using namespace std::chrono_literals;
 constexpr size_t NUM_5G_CHANNELS = 25;
 constexpr int64_t PLL_SETTLE_US = 250;
 constexpr int64_t PLL_RETURN_SETTLE_US = 450;
-constexpr int64_t DWELL_TIME_US = 2500;
+constexpr int64_t DWELL_TIME_US = 1500;
 constexpr uint16_t UDP_TX_PORT = 5600;
 constexpr uint16_t UDP_RX_PORT = 5601;
 constexpr size_t MAX_FRAME_SIZE = 1600;
@@ -75,7 +75,6 @@ constexpr std::array<int, NUM_5G_CHANNELS> CHANNELS_5G = {
     100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
     149, 153, 157, 161, 165
 };
-
 enum class LinkMsgType : uint8_t {
     VIDEO_DATA  = 0x01,
     RX_FEEDBACK = 0x02,
@@ -136,6 +135,7 @@ struct UsbSession {
         if (ctx) libusb_exit(ctx);
     }
 };
+
 static std::atomic<bool> g_running{true};
 static std::atomic<bool> g_scanning{false};
 
@@ -222,7 +222,7 @@ inline void build_control_frame(uint8_t* buf, uint16_t seq, LinkMsgType type, ui
     std::memcpy(buf + sizeof(RadiotapHeader) + sizeof(Ieee80211Header), &lhdr, sizeof(LinkControlHeader));
 }
 // ============================================================================
-// MODE MASTER : Émission vidéo + Auto-MCS 20 MHz + Micro-scan TDM
+// MODE MASTER : Émission vidéo + Auto-MCS 20 MHz + Micro-scan TDM haute vitesse
 // ============================================================================
 int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_ch) {
     std::atomic<uint8_t> active_channel{initial_ch};
@@ -305,7 +305,6 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             while (!retry_queue.empty() && retry_queue.front().send_at <= now) {
                 if (g_scanning.load(std::memory_order_relaxed)) break;
                 auto& item = retry_queue.front();
-                // Mise à jour du canal actif dans l'en-tête de la copie retransmise
                 item.data[sizeof(RadiotapHeader) + sizeof(Ieee80211Header) + 1] =
                     active_channel.load(std::memory_order_relaxed);
                 {
@@ -352,7 +351,6 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                         }
                     }
 
-                    // Retransmission à +12 ms pour couvrir la fenêtre de basculement (6 ms)
                     if (retry_queue.size() < 256) {
                         DelayedPacket dp{};
                         dp.send_at = std::chrono::steady_clock::now() + 12ms;
@@ -399,16 +397,20 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
     }
 
     std::cout << "[MASTER TX] Demarrage sur CH" << static_cast<int>(initial_ch)
-              << " (20 MHz | Auto-MCS | Auto-Switch actifs)...\n";
+              << " (20 MHz | Auto-MCS | Auto-Switch Haute Reactivite)...\n";
 
     size_t probe_idx = 0;
     uint64_t step = 0;
-    int cooldown_cycles = 2;
+    int cooldown_steps = 10;
     int mcs_up_streak = 0;
     int fb_loss_streak = 0;
+    int cur_ch_idx = 0;
+    for (size_t i = 0; i < NUM_5G_CHANNELS; ++i) {
+        if (CHANNELS_5G[i] == initial_ch) cur_ch_idx = static_cast<int>(i);
+    }
 
     while (g_running.load(std::memory_order_relaxed)) {
-        std::this_thread::sleep_for(150ms);
+        std::this_thread::sleep_for(80ms);
         if (!g_running.load(std::memory_order_relaxed)) break;
 
         // 1. Gestion Auto-MCS avec hystérésis et tolérance de 2000 ms
@@ -433,7 +435,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             std::cout << ">>> [AUTO-MCS] Baisse rapide : MCS " << static_cast<int>(cur_mcs)
                       << " -> MCS " << static_cast<int>(desired_mcs) << " (RSSI=" << rssi_val << ") <<<\n";
         } else if (desired_mcs > cur_mcs) {
-            if (++mcs_up_streak >= 10) {
+            if (++mcs_up_streak >= 18) {
                 mcs_up_streak = 0;
                 uint8_t next_mcs = cur_mcs + 1;
                 std::lock_guard<std::mutex> lk(radio_mtx);
@@ -446,134 +448,144 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             mcs_up_streak = 0;
         }
 
-        // 2. Micro-scan spectral TDM avec suspension TX pendant la mesure
-        int probe_ch = CHANNELS_5G[probe_idx];
+        // 2. Double mesure : Canal actif en continu + 1 canal candidat en rotation
         uint8_t cur_ch = active_channel.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < NUM_5G_CHANNELS; ++i) {
+            if (CHANNELS_5G[i] == cur_ch) { cur_ch_idx = static_cast<int>(i); break; }
+        }
+        int probe_ch = CHANNELS_5G[probe_idx];
 
-        decltype(rtl->GetRxEnergy(true)) e{};
+        decltype(rtl->GetRxEnergy(true)) e_cur{}, e_probe{};
         g_scanning.store(true, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(radio_mtx);
+            (void)rtl->GetRxEnergy(true);
+            precise_wait_us(DWELL_TIME_US);
+            e_cur = rtl->GetRxEnergy(true);
+
             if (probe_ch != cur_ch) {
                 rtl->FastRetune(static_cast<uint8_t>(probe_ch), true);
                 precise_wait_us(PLL_SETTLE_US);
                 (void)rtl->GetRxEnergy(true);
-            } else {
-                (void)rtl->GetRxEnergy(true);
-            }
-            precise_wait_us(DWELL_TIME_US);
-            e = rtl->GetRxEnergy(true);
-
-            if (probe_ch != cur_ch) {
+                precise_wait_us(DWELL_TIME_US);
+                e_probe = rtl->GetRxEnergy(true);
                 rtl->FastRetune(cur_ch, true);
                 precise_wait_us(PLL_RETURN_SETTLE_US);
+            } else {
+                e_probe = e_cur;
             }
         }
         g_scanning.store(false, std::memory_order_relaxed);
 
-        float raw_score = ((e.cca_ofdm + e.cca_cck) * 2.5f) + ((e.fa_ofdm + e.fa_cck) * 1.5f);
-        float score = std::min(raw_score, 500.0f);
-        state[probe_idx].score = score;
-        ema_scores[probe_idx] = (step < NUM_5G_CHANNELS) ? score : (0.50f * ema_scores[probe_idx] + 0.50f * score);
+        // Mise à jour score canal actif (70% instantané pour détecter le bruit en < 250 ms)
+        float raw_cur = ((e_cur.cca_ofdm + e_cur.cca_cck) * 2.5f) + ((e_cur.fa_ofdm + e_cur.fa_cck) * 1.5f);
+        float score_cur = std::min(raw_cur, 500.0f);
+        state[cur_ch_idx].score = score_cur;
+        ema_scores[cur_ch_idx] = (step == 0) ? score_cur : (0.30f * ema_scores[cur_ch_idx] + 0.70f * score_cur);
+
+        if (probe_ch != cur_ch) {
+            float raw_p = ((e_probe.cca_ofdm + e_probe.cca_cck) * 2.5f) + ((e_probe.fa_ofdm + e_probe.fa_cck) * 1.5f);
+            float score_p = std::min(raw_p, 500.0f);
+            state[probe_idx].score = score_p;
+            ema_scores[probe_idx] = (step < NUM_5G_CHANNELS) ? score_p : (0.50f * ema_scores[probe_idx] + 0.50f * score_p);
+        }
 
         probe_idx = (probe_idx + 1) % NUM_5G_CHANNELS;
         step++;
+        // 3. Évaluation immédiate à chaque pas (80 ms)
+        std::array<ScanResult, NUM_5G_CHANNELS> results = state;
+        float current_ch_cost = 999999.0f;
 
-        // 3. Évaluation complète toutes les 25 sondes (~3.75 s)
-        if (probe_idx == 0) {
-            std::array<ScanResult, NUM_5G_CHANNELS> results = state;
-            float current_ch_cost = 999999.0f;
-
-            for (size_t i = 0; i < NUM_5G_CHANNELS; ++i) {
-                float self_e = 0.7f * results[i].score + 0.3f * ema_scores[i];
-                float pen = 0.0f;
-                for (size_t j = 0; j < NUM_5G_CHANNELS; ++j) {
-                    pen += std::min(state[j].score, ema_scores[j]) * penalty_matrix[i][j];
-                }
-                results[i].total_cost = self_e + pen;
-                if (results[i].channel == cur_ch) current_ch_cost = results[i].total_cost;
+        for (size_t i = 0; i < NUM_5G_CHANNELS; ++i) {
+            float self_e = 0.7f * results[i].score + 0.3f * ema_scores[i];
+            float pen = 0.0f;
+            for (size_t j = 0; j < NUM_5G_CHANNELS; ++j) {
+                pen += std::min(state[j].score, ema_scores[j]) * penalty_matrix[i][j];
             }
+            results[i].total_cost = self_e + pen;
+            if (results[i].channel == cur_ch) current_ch_cost = results[i].total_cost;
+        }
 
-            std::sort(results.begin(), results.end(),
-                [](const auto& a, const auto& b) { return a.total_cost < b.total_cost; });
+        std::sort(results.begin(), results.end(),
+            [](const auto& a, const auto& b) { return a.total_cost < b.total_cost; });
 
+        if (probe_idx == 0) {
             uint64_t pkts = tx_packets.exchange(0);
-            uint64_t kbps = (tx_bytes.exchange(0) * 8) / 3750;
+            uint64_t kbps = (tx_bytes.exchange(0) * 8) / 2000;
 
             std::cout << "[MASTER CH" << static_cast<int>(cur_ch)
                       << "(c=" << static_cast<int>(std::round(current_ch_cost)) << ")"
                       << " | MCS" << static_cast<int>(current_mcs.load())
                       << " | RSSI_RX:" << rssi_val
-                      << " | " << (pkts / 4) << " pkt/s | " << kbps << " kbps] Top 3 : ";
+                      << " | " << (pkts / 2) << " pkt/s | " << kbps << " kbps] Top 3 : ";
             for (size_t i = 0; i < 3; ++i) {
                 std::cout << "CH" << results[i].channel
                           << "(c=" << static_cast<int>(std::round(results[i].total_cost)) << ") ";
             }
             std::cout << "\n";
+        }
 
-            // Sélection du meilleur canal non adjacent (>= 40 MHz d'écart)
-            const ScanResult* best_candidate = nullptr;
-            for (const auto& cand : results) {
-                if (std::abs(channel_to_freq_mhz(cand.channel) - channel_to_freq_mhz(cur_ch)) >= 40) {
-                    best_candidate = &cand;
-                    break;
-                }
+        // Sélection du meilleur canal non adjacent (>= 40 MHz d'écart)
+        const ScanResult* best_candidate = nullptr;
+        for (const auto& cand : results) {
+            if (std::abs(channel_to_freq_mhz(cand.channel) - channel_to_freq_mhz(cur_ch)) >= 40) {
+                best_candidate = &cand;
+                break;
             }
+        }
 
-            bool channel_noisy = (best_candidate != nullptr) && (
-                (current_ch_cost > 45.0f &&
-                 best_candidate->total_cost < current_ch_cost * 0.75f &&
-                 (current_ch_cost - best_candidate->total_cost) > 12.0f) ||
-                (current_ch_cost > 65.0f &&
-                 (current_ch_cost - best_candidate->total_cost) >= 15.0f)
-            );
+        bool channel_noisy = (best_candidate != nullptr) && (
+            (current_ch_cost > 45.0f &&
+             best_candidate->total_cost < current_ch_cost * 0.75f &&
+             (current_ch_cost - best_candidate->total_cost) > 12.0f) ||
+            (current_ch_cost > 60.0f &&
+             (current_ch_cost - best_candidate->total_cost) >= 12.0f)
+        );
 
-            bool link_trouble = ((fb_loss_streak >= 3 || (rssi_val > 0 && rssi_val < 65)) &&
-                                 best_candidate != nullptr &&
-                                 best_candidate->total_cost < current_ch_cost);
+        bool link_trouble = ((fb_loss_streak >= 6 || (rssi_val > 0 && rssi_val < 65)) &&
+                             best_candidate != nullptr &&
+                             best_candidate->total_cost < current_ch_cost);
 
-            if (cooldown_cycles > 0) {
-                cooldown_cycles--;
-            } else if (channel_noisy || link_trouble) {
-                uint8_t next_ch = static_cast<uint8_t>(best_candidate->channel);
-                std::cout << ">>> [MASTER] BASCULEMENT SYNCHRONISE ("
-                          << (link_trouble ? "Perte/RSSI" : "Bruit Spectre") << ") : CH"
-                          << static_cast<int>(cur_ch) << " -> CH" << static_cast<int>(next_ch) << " <<<\n";
+        if (cooldown_steps > 0) {
+            cooldown_steps--;
+        } else if (step >= NUM_5G_CHANNELS && (channel_noisy || link_trouble)) {
+            uint8_t next_ch = static_cast<uint8_t>(best_candidate->channel);
+            std::cout << ">>> [MASTER] BASCULEMENT RAPIDE ("
+                      << (link_trouble ? "Perte/RSSI" : "Bruit Spectre") << ") : CH"
+                      << static_cast<int>(cur_ch) << "(c=" << static_cast<int>(std::round(current_ch_cost))
+                      << ") -> CH" << static_cast<int>(next_ch)
+                      << "(c=" << static_cast<int>(std::round(best_candidate->total_cost)) << ") <<<\n";
 
-                std::array<uint8_t, FULL_TX_HDR_SIZE> ctrl_pkt{};
-                g_scanning.store(true, std::memory_order_relaxed);
-                {
-                    std::lock_guard<std::mutex> lk(radio_mtx);
-                    // 1. Annonce rapide sur l'ancien canal (8 trames en ~4 ms)
-                    for (int b = 0; b < 8; ++b) {
-                        uint16_t seq = global_seq.fetch_add(1, std::memory_order_relaxed);
-                        build_control_frame(ctrl_pkt.data(), seq, LinkMsgType::CHAN_SWITCH,
-                                            next_ch, current_mcs.load());
-                        dev->send_packet(ctrl_pkt.data(), ctrl_pkt.size());
-                        precise_wait_us(500);
-                    }
-                    // 2. Basculement immédiat du Master sur le nouveau canal
-                    dev->SetMonitorChannel(SelectedChannel{
-                        .Channel = next_ch,
-                        .ChannelOffset = 0,
-                        .ChannelWidth = CHANNEL_WIDTH_20
-                    });
-                    active_channel.store(next_ch, std::memory_order_relaxed);
-
-                    // 3. Stabilisation PLL + balises de présence sur le nouveau canal
+            std::array<uint8_t, FULL_TX_HDR_SIZE> ctrl_pkt{};
+            g_scanning.store(true, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lk(radio_mtx);
+                for (int b = 0; b < 8; ++b) {
+                    uint16_t seq = global_seq.fetch_add(1, std::memory_order_relaxed);
+                    build_control_frame(ctrl_pkt.data(), seq, LinkMsgType::CHAN_SWITCH,
+                                        next_ch, current_mcs.load());
+                    dev->send_packet(ctrl_pkt.data(), ctrl_pkt.size());
                     precise_wait_us(500);
-                    for (int b = 0; b < 4; ++b) {
-                        uint16_t seq = global_seq.fetch_add(1, std::memory_order_relaxed);
-                        build_control_frame(ctrl_pkt.data(), seq, LinkMsgType::CHAN_SWITCH,
-                                            next_ch, current_mcs.load());
-                        dev->send_packet(ctrl_pkt.data(), ctrl_pkt.size());
-                        precise_wait_us(400);
-                    }
                 }
-                g_scanning.store(false, std::memory_order_relaxed);
-                fb_loss_streak = 0;
-                cooldown_cycles = 2;
+                dev->SetMonitorChannel(SelectedChannel{
+                    .Channel = next_ch,
+                    .ChannelOffset = 0,
+                    .ChannelWidth = CHANNEL_WIDTH_20
+                });
+                active_channel.store(next_ch, std::memory_order_relaxed);
+
+                precise_wait_us(500);
+                for (int b = 0; b < 4; ++b) {
+                    uint16_t seq = global_seq.fetch_add(1, std::memory_order_relaxed);
+                    build_control_frame(ctrl_pkt.data(), seq, LinkMsgType::CHAN_SWITCH,
+                                        next_ch, current_mcs.load());
+                    dev->send_packet(ctrl_pkt.data(), ctrl_pkt.size());
+                    precise_wait_us(400);
+                }
             }
+            g_scanning.store(false, std::memory_order_relaxed);
+            fb_loss_streak = 0;
+            cooldown_steps = 30;
         }
     }
 
