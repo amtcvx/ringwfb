@@ -33,7 +33,7 @@ gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=9
 using namespace std::chrono_literals;
 
 constexpr uint16_t UDP_OUT_PORT = 5600;
-constexpr uint8_t INITIAL_RX_CHANNEL = 140;
+constexpr uint8_t INITIAL_RX_CHANNEL = 36; // Canal 36 (5180 MHz, non-DFS, autorisé partout)
 constexpr size_t NUM_5G_CHANNELS = 25;
 
 // Identifiants partagés avec ultrascan_tx.cpp
@@ -114,7 +114,11 @@ static IRadio* g_radio_ptr = nullptr;
 
 void handle_sigint(int) {
     g_running.store(false, std::memory_order_relaxed);
-    if (g_radio_ptr) g_radio_ptr->StopRxLoop();
+    if (g_radio_ptr) {
+        try {
+            g_radio_ptr->StopRxLoop();
+        } catch (...) {}
+    }
 }
 
 inline void set_realtime_priority(int prio) {
@@ -130,7 +134,7 @@ int main() {
     UsbSession usb;
     if (libusb_init(&usb.ctx) < 0) return 1;
 
-    // ASUS USB-AC56 (RTL8812AU)
+    // ASUS USB-AC56 (RTL8812AU - Jaguar1)
     usb.handle = libusb_open_device_with_vid_pid(usb.ctx, 0x0b05, 0x17d2);
     if (!usb.handle) {
         std::cerr << "Adaptateur RX 0b05:17d2 introuvable\n";
@@ -156,12 +160,18 @@ int main() {
 
     WiFiDriver driver(logger);
     devourer::DeviceConfig cfg;
+
     auto dev = driver.CreateRadio(usb.handle, usb.ctx, nullptr, cfg);
-    auto* rtl = dev ? dynamic_cast<IRtlRadio*>(dev.get()) : nullptr;
-    if (!rtl) return 1;
+    if (!dev) return 1;
+
+    auto caps = dev->GetAdapterCaps();
+    if (caps.supported) {
+        std::cout << "Puce RX detectee : " << caps.chip_name << "\n";
+    }
 
     PacketDeduplicator dedup;
     std::atomic<uint8_t> current_channel{INITIAL_RX_CHANNEL};
+    std::atomic<uint64_t> rx_raw_total{0};
     std::atomic<uint64_t> rx_unique{0};
     std::atomic<uint64_t> rx_dups{0};
     std::atomic<int64_t> last_valid_rx_ms{0};
@@ -180,6 +190,8 @@ int main() {
 
     // Callback RX haute performance (zéro appel USB, zéro verrou bloquant)
     Action_ParsedRadioPacket packet_cb = [&](const Packet& pkt) {
+        rx_raw_total.fetch_add(1, std::memory_order_relaxed);
+
         size_t len = pkt.Data.size();
         if (len <= sizeof(Ieee80211Header)) return;
 
@@ -191,8 +203,8 @@ int main() {
 
         const auto* dot11 = reinterpret_cast<const Ieee80211Header*>(pkt.Data.data());
 
-        // 1. Filtrer uniquement nos trames Data (0x0008) provenant de notre TX
-        if ((dot11->frame_control & 0x00FF) != 0x0008) return;
+        // 1. Filtrer uniquement nos trames Data (type=Data 0x08 sur l'octet bas) provenant de notre TX
+        if ((dot11->frame_control & 0x000C) != 0x0008) return;
         if (std::memcmp(dot11->addr2, EXPECTED_SRC_MAC.data(), 6) != 0) return;
 
         const uint8_t* payload = pkt.Data.data() + sizeof(Ieee80211Header);
@@ -203,7 +215,6 @@ int main() {
             if (payload_len >= sizeof(ChannelSwitchPayload)) {
                 const auto* cmd = reinterpret_cast<const ChannelSwitchPayload*>(payload);
                 if (cmd->magic == 0x4E435355 && cmd->target_channel != current_channel.load(std::memory_order_relaxed)) {
-                    // Éviter de réarmer plusieurs fois sur la même salve de 10 paquets
                     uint8_t expected = 0;
                     if (pending_target_ch.compare_exchange_strong(expected, cmd->target_channel)) {
                         pending_delay_ms.store(cmd->switch_delay_ms, std::memory_order_relaxed);
@@ -229,15 +240,16 @@ int main() {
                reinterpret_cast<const sockaddr*>(&dest_addr), sizeof(dest_addr));
         rx_unique.fetch_add(1, std::memory_order_relaxed);
     };
-    // Thread de contrôle rapide : sauts synchronisés, balayage de secours (<250 ms) et logs
+    // Thread de contrôle : sauts synchronisés, balayage posé (300 ms/canal) et logs
     std::thread control_thread([&]() {
         set_realtime_priority(50);
         size_t hunt_idx = 0;
         auto last_stats_time = std::chrono::steady_clock::now();
+        auto last_hunt_step = std::chrono::steady_clock::now();
 
         while (g_running.load(std::memory_order_relaxed)) {
             std::unique_lock<std::mutex> lk(ctrl_mtx);
-            ctrl_cv.wait_for(lk, 25ms, [&]() {
+            ctrl_cv.wait_for(lk, 50ms, [&]() {
                 return pending_target_ch.load(std::memory_order_relaxed) != 0 ||
                        !g_running.load(std::memory_order_relaxed);
             });
@@ -253,7 +265,16 @@ int main() {
                     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
                 }
 
-                rtl->FastRetune(target_ch, true);
+                try {
+                    dev->SetMonitorChannel(SelectedChannel{
+                        .Channel = target_ch,
+                        .ChannelOffset = 0,
+                        .ChannelWidth = CHANNEL_WIDTH_20
+                    });
+                } catch (const std::exception& e) {
+                    std::cerr << "[WARN SetMonitorChannel] " << e.what() << "\n";
+                }
+
                 current_channel.store(target_ch, std::memory_order_relaxed);
                 dedup.reset();
                 last_valid_rx_ms.store(now_ms(), std::memory_order_relaxed);
@@ -264,33 +285,46 @@ int main() {
                 continue;
             }
 
-            // B. Mode recherche rapide (Channel Hunter) si perte de signal > 250 ms
+            // B. Mode recherche posé : déclenché après 2.5s de silence, 300ms d'écoute par canal
+            auto now = std::chrono::steady_clock::now();
             int64_t silence_ms = now_ms() - last_valid_rx_ms.load(std::memory_order_relaxed);
-            if (silence_ms > 250) {
+            if (silence_ms > 2500 && (now - last_hunt_step) >= 300ms) {
+                last_hunt_step = now;
                 uint8_t scan_ch = CHANNELS_5G[hunt_idx];
                 hunt_idx = (hunt_idx + 1) % NUM_5G_CHANNELS;
 
-                rtl->FastRetune(scan_ch, true);
+                try {
+                    dev->SetMonitorChannel(SelectedChannel{
+                        .Channel = scan_ch,
+                        .ChannelOffset = 0,
+                        .ChannelWidth = CHANNEL_WIDTH_20
+                    });
+                } catch (const std::exception& e) {
+                    std::cerr << "[WARN Hunt SetMonitorChannel] " << e.what() << "\n";
+                }
+
                 current_channel.store(scan_ch, std::memory_order_relaxed);
                 dedup.reset();
-                std::cout << "[RX HUNT] Signal perdu (" << silence_ms << " ms) -> Ecoute CH"
+                std::cout << "[RX HUNT] Silence (" << silence_ms << " ms) -> Ecoute CH"
                           << static_cast<int>(scan_ch) << "...\n";
             }
 
-            // C. Affichage des statistiques toutes les 1000 ms
-            auto now = std::chrono::steady_clock::now();
+            // C. Affichage des statistiques toutes les 1000 ms (avec compteur brut radio)
             if (now - last_stats_time >= 1000ms) {
                 last_stats_time = now;
+                uint64_t raw = rx_raw_total.exchange(0);
                 uint64_t u = rx_unique.exchange(0);
                 uint64_t d = rx_dups.exchange(0);
                 std::cout << "[RX CH" << static_cast<int>(current_channel.load(std::memory_order_relaxed))
-                          << "] Utiles: " << u << " pkt/s | Doublons FEC rejetes: " << d << " pkt/s\n";
+                          << "] Brut Wi-Fi: " << raw << " pkt/s"
+                          << " | Utiles: " << u << " pkt/s"
+                          << " | Doublons FEC rejetes: " << d << " pkt/s\n";
             }
         }
     });
 
-    std::cout << "RX actif sur CH" << static_cast<int>(INITIAL_RX_CHANNEL)
-              << " -> UDP :" << UDP_OUT_PORT << " (Auto-switch + Fast Hunter 250ms actifs)...\n";
+    std::cout << "RX Jaguar1 actif sur CH" << static_cast<int>(INITIAL_RX_CHANNEL)
+              << " -> UDP :" << UDP_OUT_PORT << " (Auto-switch + Hunter 300ms actifs)...\n";
 
     SelectedChannel ch_cfg{
         .Channel = INITIAL_RX_CHANNEL,
@@ -298,16 +332,23 @@ int main() {
         .ChannelWidth = CHANNEL_WIDTH_20
     };
 
-    // Démarrage bloquant de la boucle RX (sur le thread principal)
+    // Init() ouvre explicitement le chemin matériel RX sur Jaguar1 (RTL8812A)
     g_radio_ptr = dev.get();
-    dev->Init(packet_cb, ch_cfg);
+    try {
+        dev->Init(packet_cb, ch_cfg);
+    } catch (const std::exception& e) {
+        std::cerr << "\n[ERREUR JAGUAR1 RX] " << e.what() << "\n";
+    }
     g_radio_ptr = nullptr;
 
     std::cout << "\nArret propre RX...\n";
+    g_running.store(false, std::memory_order_relaxed);
     ctrl_cv.notify_all();
     if (control_thread.joinable()) control_thread.join();
 
-    dev->Stop();
+    try {
+        dev->Stop();
+    } catch (...) {}
     dev.reset();
     close(udp_fd);
     return 0;

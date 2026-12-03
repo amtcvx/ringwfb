@@ -38,6 +38,7 @@ gst-launch-1.0 -e videotestsrc is-live=true pattern=ball ! \
 using namespace std::chrono_literals;
 
 constexpr size_t NUM_5G_CHANNELS = 25;
+constexpr uint8_t INITIAL_TX_CHANNEL = 36; // Aligné avec INITIAL_RX_CHANNEL = 36 (non-DFS)
 constexpr int64_t PLL_SETTLE_US = 300;
 constexpr int64_t PLL_RETURN_SETTLE_US = 600;
 constexpr int64_t DWELL_TIME_US = 2000;
@@ -137,7 +138,7 @@ int main() {
     UsbSession usb;
     if (libusb_init(&usb.ctx) < 0) return 1;
 
-    // ASUS USB-AC56 (RTL8812AU)
+    // ASUS USB-AC56 (RTL8812AU - Jaguar1)
     usb.handle = libusb_open_device_with_vid_pid(usb.ctx, 0x0b05, 0x17d2);
     if (!usb.handle) {
         std::cerr << "Adaptateur 0b05:17d2 introuvable\n";
@@ -160,8 +161,8 @@ int main() {
     auto* rtl = dev ? dynamic_cast<IRtlRadio*>(dev.get()) : nullptr;
     if (!rtl) return 1;
 
-    // Démarrage en mode TX+Contrôle (sans boucle RX bloquante)
-    std::atomic<uint8_t> active_channel{140};
+    // Démarrage sur INITIAL_TX_CHANNEL (36) aligné avec le RX
+    std::atomic<uint8_t> active_channel{INITIAL_TX_CHANNEL};
     dev->InitWrite(SelectedChannel{
         .Channel = active_channel.load(),
         .ChannelOffset = 0,
@@ -342,7 +343,8 @@ int main() {
         precise_wait_us(PLL_RETURN_SETTLE_US);
         active_channel.store(new_ch, std::memory_order_relaxed);
     };
-    std::cout << "TX UDP :" << UDP_VIDEO_PORT << " + Detection Jam Rapide (<150ms) actifs (Ctrl+C pour arreter)...\n";
+    std::cout << "TX UDP :" << UDP_VIDEO_PORT << " sur CH" << static_cast<int>(INITIAL_TX_CHANNEL)
+              << " + Detection Jam Rapide (<150ms) actifs (Ctrl+C pour arreter)...\n";
 
     size_t probe_idx = 0;
     uint64_t step = 0;
