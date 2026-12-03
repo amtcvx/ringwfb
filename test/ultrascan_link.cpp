@@ -8,28 +8,27 @@ Lancement Master (TX + Scan + Auto-MCS + Auto-Switch) :
 Lancement Receiver (RX + Télémétrie RSSI + Suivi auto) :
 ./ultrascan_link rx [canal_initial] [index_usb]
 
---- Pipelines GStreamer TX (Émetteur - Anti-artefacts / CBR) ---
+--- Pipelines GStreamer TX (Émetteur - Transition sans image grise / Intra-Refresh) ---
 
 Option 1 : Caméra USB (V4L2)
 gst-launch-1.0 v4l2src device=/dev/video0 ! \
   videoconvert ! video/x-raw,format=I420,width=640,height=480,framerate=30/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=10 option-string="repeat-headers=1:aud=1:vbv-bufsize=500:vbv-maxrate=2000" ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=6 option-string="repeat-headers=1:aud=1:intra-refresh=1:vbv-bufsize=500:vbv-maxrate=2000" ! \
   rtph265pay config-interval=1 pt=96 mtu=1300 ! \
   udpsink host=127.0.0.1 port=5600 sync=false
 
 Option 2 : Mire de test (720p30)
 gst-launch-1.0 -e videotestsrc is-live=true pattern=ball ! \
   video/x-raw,width=1280,height=720,framerate=30/1,format=I420 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=10 option-string="repeat-headers=1:aud=1:vbv-bufsize=500:vbv-maxrate=2000" ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=6 option-string="repeat-headers=1:aud=1:intra-refresh=1:vbv-bufsize=500:vbv-maxrate=2000" ! \
   rtph265pay config-interval=1 pt=96 mtu=1300 ! \
   udpsink host=127.0.0.1 port=5600 sync=false
 
---- Pipeline GStreamer RX (Récepteur - JitterBuffer + Couleurs garanties) ---
+--- Pipeline GStreamer RX (Récepteur - JitterBuffer + Négociation auto) ---
 gst-launch-1.0 udpsrc port=5601 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
   rtpjitterbuffer latency=30 drop-on-latency=true ! \
   rtph265depay ! h265parse ! avdec_h265 ! \
   videoconvert ! autovideosink sync=false
-
 */
 
 #include <iostream>
@@ -545,14 +544,15 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                 g_scanning.store(true, std::memory_order_relaxed);
                 {
                     std::lock_guard<std::mutex> lk(radio_mtx);
-                    // Rafale renforcée de 25 trames (~20 ms) pour garantir le basculement sans perte vidéo
-                    for (int b = 0; b < 25; ++b) {
+                    // 1. Annonce rapide sur l'ancien canal (8 trames en ~4 ms)
+                    for (int b = 0; b < 8; ++b) {
                         uint16_t seq = global_seq.fetch_add(1, std::memory_order_relaxed);
                         build_control_frame(ctrl_pkt.data(), seq, LinkMsgType::CHAN_SWITCH,
                                             next_ch, current_mcs.load());
                         dev->send_packet(ctrl_pkt.data(), ctrl_pkt.size());
-                        precise_wait_us(800);
+                        precise_wait_us(500);
                     }
+                    // 2. Basculement immédiat du Master sur le nouveau canal
                     dev->SetMonitorChannel(SelectedChannel{
                         .Channel = next_ch,
                         .ChannelOffset = 0,
@@ -560,6 +560,16 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                     });
                     active_channel.store(next_ch, std::memory_order_relaxed);
                     clear_retry_flag.store(true, std::memory_order_relaxed);
+
+                    // 3. Stabilisation PLL + balises de présence sur le nouveau canal
+                    precise_wait_us(500);
+                    for (int b = 0; b < 4; ++b) {
+                        uint16_t seq = global_seq.fetch_add(1, std::memory_order_relaxed);
+                        build_control_frame(ctrl_pkt.data(), seq, LinkMsgType::CHAN_SWITCH,
+                                            next_ch, current_mcs.load());
+                        dev->send_packet(ctrl_pkt.data(), ctrl_pkt.size());
+                        precise_wait_us(400);
+                    }
                 }
                 g_scanning.store(false, std::memory_order_relaxed);
                 fb_loss_streak = 0;
