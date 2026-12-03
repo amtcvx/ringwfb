@@ -180,13 +180,29 @@ inline void apply_ht_mcs_20mhz(std::unique_ptr<IRadio>& dev, uint8_t mcs) {
     dev->SetTxMode(tx_mode);
 }
 
-inline uint8_t compute_target_mcs(int rssi) {
-    if (rssi <= 0)  return 3; // Valeur par défaut avant réception télémétrie
-    if (rssi < 35)  return 1; // 14.4 Mbps
-    if (rssi < 50)  return 2; // 21.7 Mbps
-    if (rssi < 65)  return 3; // 28.9 Mbps
-    if (rssi < 80)  return 4; // 43.3 Mbps
-    return 5;                 // 57.8 Mbps
+inline uint8_t compute_target_mcs_hysteresis(int rssi, uint8_t current_mcs) {
+    if (rssi <= 0) return 3;
+
+    switch (current_mcs) {
+        case 1:
+            return (rssi >= 38) ? 2 : 1;
+        case 2:
+            if (rssi < 33) return 1;
+            if (rssi >= 53) return 3;
+            return 2;
+        case 3:
+            if (rssi < 48) return 2;
+            if (rssi >= 68) return 4;
+            return 3;
+        case 4:
+            if (rssi < 63) return 3;
+            if (rssi >= 83) return 5;
+            return 4;
+        case 5:
+            return (rssi < 75) ? 4 : 5;
+        default:
+            return 3;
+    }
 }
 
 inline void build_control_frame(uint8_t* buf, uint16_t seq, LinkMsgType type, uint8_t channel, uint8_t metric) {
@@ -281,7 +297,6 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                 retry_queue.clear();
             }
 
-            // Envoi des paquets de redondance arrivés à échéance
             auto now = std::chrono::steady_clock::now();
             while (!retry_queue.empty() && retry_queue.front().send_at <= now) {
                 auto& item = retry_queue.front();
@@ -294,7 +309,6 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                 retry_queue.pop_front();
             }
 
-            // Calcul du délai d'attente jusqu'au prochain retry ou heartbeat
             int timeout_ms = 5;
             if (!retry_queue.empty()) {
                 auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(retry_queue.front().send_at - now).count();
@@ -305,7 +319,6 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             bool received_any = false;
 
             if (ret > 0 && (pfd.revents & POLLIN)) {
-                // Vidage complet du buffer UDP entrant pour minimiser la latence
                 while (g_running.load(std::memory_order_relaxed)) {
                     ssize_t n = recv(udp_fd, frame_buf.data() + FULL_TX_HDR_SIZE, MAX_FRAME_SIZE - FULL_TX_HDR_SIZE, 0);
                     if (n <= 0) break;
@@ -331,7 +344,6 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                         }
                     }
 
-                    // Ajout en file de redondance temporelle (+7 ms)
                     if (retry_queue.size() < 256) {
                         DelayedPacket dp{};
                         dp.send_at = std::chrono::steady_clock::now() + 7ms;
@@ -359,7 +371,6 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             }
         }
     });
-    // Précalcul de la matrice d'interférences entre canaux adjacents
     std::array<std::array<float, NUM_5G_CHANNELS>, NUM_5G_CHANNELS> penalty_matrix{};
     for (size_t i = 0; i < NUM_5G_CHANNELS; ++i) {
         int fi = channel_to_freq_mhz(CHANNELS_5G[i]);
@@ -390,11 +401,11 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
         std::this_thread::sleep_for(150ms);
         if (!g_running.load(std::memory_order_relaxed)) break;
 
-        // 1. Gestion Auto-MCS
+        // 1. Gestion Auto-MCS avec hystérésis
         int fb_age = static_cast<int>(now_ms() - last_feedback_ms.load(std::memory_order_relaxed));
         int rssi_val = (fb_age < 1000) ? peer_rssi.load(std::memory_order_relaxed) : 0;
         uint8_t cur_mcs = current_mcs.load(std::memory_order_relaxed);
-        uint8_t desired_mcs = compute_target_mcs(rssi_val);
+        uint8_t desired_mcs = compute_target_mcs_hysteresis(rssi_val, cur_mcs);
 
         if (desired_mcs < cur_mcs) {
             mcs_up_streak = 0;
@@ -404,7 +415,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             std::cout << ">>> [AUTO-MCS] Baisse rapide : MCS " << static_cast<int>(cur_mcs)
                       << " -> MCS " << static_cast<int>(desired_mcs) << " (RSSI=" << rssi_val << ") <<<\n";
         } else if (desired_mcs > cur_mcs) {
-            if (++mcs_up_streak >= 8) {
+            if (++mcs_up_streak >= 10) {
                 mcs_up_streak = 0;
                 uint8_t next_mcs = cur_mcs + 1;
                 std::lock_guard<std::mutex> lk(radio_mtx);
@@ -417,7 +428,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             mcs_up_streak = 0;
         }
 
-        // 2. Micro-scan spectral TDM
+        // 2. Micro-scan spectral TDM avec purge des compteurs matériels
         int probe_ch = CHANNELS_5G[probe_idx];
         uint8_t cur_ch = active_channel.load(std::memory_order_relaxed);
 
@@ -427,6 +438,9 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             if (probe_ch != cur_ch) {
                 rtl->FastRetune(static_cast<uint8_t>(probe_ch), true);
                 precise_wait_us(PLL_SETTLE_US);
+                (void)rtl->GetRxEnergy(true);
+            } else {
+                (void)rtl->GetRxEnergy(true);
             }
             precise_wait_us(DWELL_TIME_US);
             e = rtl->GetRxEnergy(true);
@@ -437,9 +451,10 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             }
         }
 
-        float score = ((e.cca_ofdm + e.cca_cck) * 2.0f) + ((e.fa_ofdm + e.fa_cck) * 1.0f);
+        float raw_score = ((e.cca_ofdm + e.cca_cck) * 2.0f) + ((e.fa_ofdm + e.fa_cck) * 1.0f);
+        float score = std::min(raw_score, 500.0f);
         state[probe_idx].score = score;
-        ema_scores[probe_idx] = (step < NUM_5G_CHANNELS) ? score : (0.70f * ema_scores[probe_idx] + 0.30f * score);
+        ema_scores[probe_idx] = (step < NUM_5G_CHANNELS) ? score : (0.75f * ema_scores[probe_idx] + 0.25f * score);
 
         probe_idx = (probe_idx + 1) % NUM_5G_CHANNELS;
         step++;
@@ -453,13 +468,13 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                 float self_e = 0.6f * results[i].score + 0.4f * ema_scores[i];
                 float pen = 0.0f;
                 for (size_t j = 0; j < NUM_5G_CHANNELS; ++j) {
-                    pen += std::max(state[j].score, ema_scores[j]) * penalty_matrix[i][j];
+                    pen += std::min(state[j].score, ema_scores[j]) * penalty_matrix[i][j];
                 }
                 results[i].total_cost = self_e + pen;
                 if (results[i].channel == cur_ch) current_ch_cost = results[i].total_cost;
             }
 
-            std::partial_sort(results.begin(), results.begin() + 3, results.end(),
+            std::sort(results.begin(), results.end(),
                 [](const auto& a, const auto& b) { return a.total_cost < b.total_cost; });
 
             uint64_t pkts = tx_packets.exchange(0);
@@ -475,13 +490,26 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             }
             std::cout << "\n";
 
+            // Sélection du meilleur canal non adjacent (>= 40 MHz d'écart)
+            const ScanResult* best_candidate = nullptr;
+            for (const auto& cand : results) {
+                if (std::abs(channel_to_freq_mhz(cand.channel) - channel_to_freq_mhz(cur_ch)) >= 40) {
+                    best_candidate = &cand;
+                    break;
+                }
+            }
+
+            bool link_degraded = (rssi_val > 0 && rssi_val < 65);
+            bool channel_congested = (current_ch_cost > 120.0f);
+
             if (cooldown_cycles > 0) {
                 cooldown_cycles--;
-            } else if (results[0].channel != cur_ch &&
-                       results[0].total_cost < current_ch_cost * 0.75f &&
-                       (current_ch_cost - results[0].total_cost) > 15.0f) {
+            } else if (best_candidate != nullptr &&
+                       (link_degraded || channel_congested) &&
+                       best_candidate->total_cost < current_ch_cost * 0.65f &&
+                       (current_ch_cost - best_candidate->total_cost) > 35.0f) {
 
-                uint8_t next_ch = static_cast<uint8_t>(results[0].channel);
+                uint8_t next_ch = static_cast<uint8_t>(best_candidate->channel);
                 std::cout << ">>> [MASTER] BASCULEMENT SYNCHRONISE : CH"
                           << static_cast<int>(cur_ch) << " -> CH" << static_cast<int>(next_ch) << " <<<\n";
 
@@ -503,7 +531,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                     active_channel.store(next_ch, std::memory_order_relaxed);
                     clear_retry_flag.store(true, std::memory_order_relaxed);
                 }
-                cooldown_cycles = 2;
+                cooldown_cycles = 4;
             }
         }
     }
@@ -542,7 +570,6 @@ int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t initial_channel) {
     std::atomic<int64_t> last_valid_rx_ms{now_ms()};
     std::mutex radio_mtx;
 
-    // Déduplication par fenêtre glissante (12 bits : 0..4095)
     std::array<int64_t, 4096> seq_timestamp_ms{};
     seq_timestamp_ms.fill(-10000);
 
@@ -584,7 +611,6 @@ int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t initial_channel) {
         }
 
         uint16_t seq = (dot11->seq_ctrl >> 4) & 0x0FFF;
-        // Un doublon issu de la redondance TX arrive dans les ~50 ms suivant l'original
         if (t_now - seq_timestamp_ms[seq] < 100) {
             rx_dup_pkts.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -616,9 +642,8 @@ int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t initial_channel) {
     {
         std::lock_guard<std::mutex> lk(radio_mtx);
         dev->SetCcaMode(true);
-        apply_ht_mcs_20mhz(dev, 1); // MCS robuste pour le retour télémétrie
+        apply_ht_mcs_20mhz(dev, 1);
     }
-
     std::array<uint8_t, FULL_TX_HDR_SIZE> fb_pkt{};
     uint16_t fb_seq = 0;
     size_t scan_idx = 0;
@@ -771,3 +796,4 @@ int main(int argc, char* argv[]) {
     dev.reset();
     return ret;
 }
+
