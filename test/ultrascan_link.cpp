@@ -63,7 +63,7 @@ using namespace std::chrono_literals;
 constexpr size_t NUM_5G_CHANNELS = 25;
 constexpr int64_t PLL_SETTLE_US = 250;
 constexpr int64_t PLL_RETURN_SETTLE_US = 450;
-constexpr int64_t DWELL_TIME_US = 1200;
+constexpr int64_t DWELL_TIME_US = 2500;
 constexpr uint16_t UDP_TX_PORT = 5600;
 constexpr uint16_t UDP_RX_PORT = 5601;
 constexpr size_t MAX_FRAME_SIZE = 1600;
@@ -396,14 +396,23 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
     uint64_t step = 0;
     int cooldown_cycles = 2;
     int mcs_up_streak = 0;
+    int fb_loss_streak = 0;
 
     while (g_running.load(std::memory_order_relaxed)) {
         std::this_thread::sleep_for(150ms);
         if (!g_running.load(std::memory_order_relaxed)) break;
 
-        // 1. Gestion Auto-MCS avec hystérésis
+        // 1. Gestion Auto-MCS avec hystérésis et tolérance de 2000 ms
         int fb_age = static_cast<int>(now_ms() - last_feedback_ms.load(std::memory_order_relaxed));
-        int rssi_val = (fb_age < 1000) ? peer_rssi.load(std::memory_order_relaxed) : 0;
+        bool fb_valid = (last_feedback_ms.load(std::memory_order_relaxed) > 0 && fb_age < 2000);
+        int rssi_val = fb_valid ? peer_rssi.load(std::memory_order_relaxed) : 0;
+
+        if (!fb_valid && last_feedback_ms.load(std::memory_order_relaxed) > 0) {
+            fb_loss_streak++;
+        } else {
+            fb_loss_streak = 0;
+        }
+
         uint8_t cur_mcs = current_mcs.load(std::memory_order_relaxed);
         uint8_t desired_mcs = compute_target_mcs_hysteresis(rssi_val, cur_mcs);
 
@@ -451,10 +460,10 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             }
         }
 
-        float raw_score = ((e.cca_ofdm + e.cca_cck) * 2.0f) + ((e.fa_ofdm + e.fa_cck) * 1.0f);
+        float raw_score = ((e.cca_ofdm + e.cca_cck) * 2.5f) + ((e.fa_ofdm + e.fa_cck) * 1.5f);
         float score = std::min(raw_score, 500.0f);
         state[probe_idx].score = score;
-        ema_scores[probe_idx] = (step < NUM_5G_CHANNELS) ? score : (0.75f * ema_scores[probe_idx] + 0.25f * score);
+        ema_scores[probe_idx] = (step < NUM_5G_CHANNELS) ? score : (0.50f * ema_scores[probe_idx] + 0.50f * score);
 
         probe_idx = (probe_idx + 1) % NUM_5G_CHANNELS;
         step++;
@@ -465,7 +474,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             float current_ch_cost = 999999.0f;
 
             for (size_t i = 0; i < NUM_5G_CHANNELS; ++i) {
-                float self_e = 0.6f * results[i].score + 0.4f * ema_scores[i];
+                float self_e = 0.7f * results[i].score + 0.3f * ema_scores[i];
                 float pen = 0.0f;
                 for (size_t j = 0; j < NUM_5G_CHANNELS; ++j) {
                     pen += std::min(state[j].score, ema_scores[j]) * penalty_matrix[i][j];
@@ -499,24 +508,27 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                 }
             }
 
-            bool link_degraded = (rssi_val > 0 && rssi_val < 65);
-            bool channel_congested = (current_ch_cost > 120.0f);
+            bool channel_noisy = (current_ch_cost > 45.0f &&
+                                  best_candidate != nullptr &&
+                                  best_candidate->total_cost < current_ch_cost * 0.75f &&
+                                  (current_ch_cost - best_candidate->total_cost) > 12.0f);
+
+            bool link_trouble = ((fb_loss_streak >= 3 || (rssi_val > 0 && rssi_val < 65)) &&
+                                 best_candidate != nullptr &&
+                                 best_candidate->total_cost < current_ch_cost);
 
             if (cooldown_cycles > 0) {
                 cooldown_cycles--;
-            } else if (best_candidate != nullptr &&
-                       (link_degraded || channel_congested) &&
-                       best_candidate->total_cost < current_ch_cost * 0.65f &&
-                       (current_ch_cost - best_candidate->total_cost) > 35.0f) {
-
+            } else if (channel_noisy || link_trouble) {
                 uint8_t next_ch = static_cast<uint8_t>(best_candidate->channel);
-                std::cout << ">>> [MASTER] BASCULEMENT SYNCHRONISE : CH"
+                std::cout << ">>> [MASTER] BASCULEMENT SYNCHRONISE ("
+                          << (link_trouble ? "Perte/RSSI" : "Bruit Spectre") << ") : CH"
                           << static_cast<int>(cur_ch) << " -> CH" << static_cast<int>(next_ch) << " <<<\n";
 
                 std::array<uint8_t, FULL_TX_HDR_SIZE> ctrl_pkt{};
                 {
                     std::lock_guard<std::mutex> lk(radio_mtx);
-                    for (int b = 0; b < 12; ++b) {
+                    for (int b = 0; b < 15; ++b) {
                         uint16_t seq = global_seq.fetch_add(1, std::memory_order_relaxed);
                         build_control_frame(ctrl_pkt.data(), seq, LinkMsgType::CHAN_SWITCH,
                                             next_ch, current_mcs.load());
@@ -531,7 +543,8 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                     active_channel.store(next_ch, std::memory_order_relaxed);
                     clear_retry_flag.store(true, std::memory_order_relaxed);
                 }
-                cooldown_cycles = 4;
+                fb_loss_streak = 0;
+                cooldown_cycles = 2;
             }
         }
     }
