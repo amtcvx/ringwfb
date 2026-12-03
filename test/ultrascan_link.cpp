@@ -150,7 +150,7 @@ constexpr int channel_to_freq_mhz(int ch) {
 }
 
 // ============================================================================
-// MODE MASTER : Émission vidéo + Micro-scan TDM + Synchronisation canal
+// MODE MASTER : Émission vidéo + Heartbeat + Micro-scan TDM + Auto-Switch
 // ============================================================================
 int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_ch) {
     std::atomic<uint8_t> active_channel{initial_ch};
@@ -203,6 +203,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
         uint16_t seq_num = 0;
         constexpr size_t hdr_size = sizeof(RadiotapHeader) + sizeof(Ieee80211Header) + sizeof(LinkControlHeader);
         std::memcpy(frame_buf.data(), &rtap, sizeof(RadiotapHeader));
+        auto last_heartbeat = std::chrono::steady_clock::now();
 
         while (g_running.load(std::memory_order_relaxed)) {
             if (clear_retry_flag.exchange(false, std::memory_order_relaxed)) {
@@ -222,8 +223,26 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             }
 
             ssize_t n = recv(udp_fd, frame_buf.data() + hdr_size, frame_buf.size() - hdr_size, 0);
-            if (n <= 0) continue;
+            if (n <= 0) {
+                // Balise de présence (Heartbeat) toutes les 100 ms si aucune vidéo n'arrive
+                auto now_hb = std::chrono::steady_clock::now();
+                if (now_hb - last_heartbeat >= 100ms) {
+                    last_heartbeat = now_hb;
+                    dot11.seq_ctrl = (seq_num++ & 0x0FFF) << 4;
+                    link_hdr.msg_type = static_cast<uint8_t>(LinkMsgType::CHAN_SWITCH);
+                    link_hdr.target_channel = active_channel.load(std::memory_order_relaxed);
 
+                    std::memcpy(frame_buf.data() + sizeof(RadiotapHeader), &dot11, sizeof(Ieee80211Header));
+                    std::memcpy(frame_buf.data() + sizeof(RadiotapHeader) + sizeof(Ieee80211Header),
+                                &link_hdr, sizeof(LinkControlHeader));
+
+                    std::lock_guard<std::mutex> lk(radio_mtx);
+                    dev->send_packet(frame_buf.data(), hdr_size);
+                }
+                continue;
+            }
+
+            last_heartbeat = std::chrono::steady_clock::now();
             const size_t total_len = hdr_size + static_cast<size_t>(n);
             dot11.seq_ctrl = (seq_num++ & 0x0FFF) << 4;
             link_hdr.msg_type = static_cast<uint8_t>(LinkMsgType::VIDEO_DATA);
@@ -270,7 +289,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
     }
 
     std::cout << "[MASTER TX] Demarrage sur CH" << static_cast<int>(initial_ch)
-              << " (Sync + Auto-Switch actifs)...\n";
+              << " (Heartbeat + Sync + Auto-Switch actifs)...\n";
 
     size_t probe_idx = 0;
     uint64_t step = 0;
@@ -319,9 +338,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                     pen += std::max(state[j].score, ema_scores[j]) * penalty_matrix[i][j];
                 }
                 results[i].total_cost = self_e + pen;
-                if (results[i].channel == cur_ch) {
-                    current_ch_cost = results[i].total_cost;
-                }
+                if (results[i].channel == cur_ch) current_ch_cost = results[i].total_cost;
             }
 
             std::partial_sort(results.begin(), results.begin() + 3, results.end(),
@@ -427,6 +444,9 @@ int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t initial_channel) {
         if (std::memcmp(dot11->addr2, LINK_MAC.data(), 6) != 0) return;
 
         last_valid_rx_ms.store(now_ms(), std::memory_order_relaxed);
+        if (pkt.RxAtrib.physt) {
+            last_rssi.store(std::max(pkt.RxAtrib.rssi[0], pkt.RxAtrib.rssi[1]), std::memory_order_relaxed);
+        }
 
         const auto* lhdr = reinterpret_cast<const LinkControlHeader*>(raw + sizeof(Ieee80211Header));
         uint8_t cur = current_rx_ch.load(std::memory_order_relaxed);
@@ -435,7 +455,7 @@ int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t initial_channel) {
             requested_rx_ch.store(lhdr->target_channel, std::memory_order_relaxed);
         }
         if (lhdr->msg_type == static_cast<uint8_t>(LinkMsgType::CHAN_SWITCH)) {
-            return;
+            return; // Heartbeat ou annonce de saut : lien confirmé, pas de payload vidéo
         }
 
         uint16_t seq = (dot11->seq_ctrl >> 4) & 0x0FFF;
@@ -455,10 +475,6 @@ int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t initial_channel) {
                    reinterpret_cast<const sockaddr*>(&dest_addr), sizeof(dest_addr));
             rx_unique_pkts.fetch_add(1, std::memory_order_relaxed);
             rx_bytes.fetch_add(payload_len, std::memory_order_relaxed);
-
-            if (pkt.RxAtrib.physt) {
-                last_rssi.store(std::max(pkt.RxAtrib.rssi[0], pkt.RxAtrib.rssi[1]), std::memory_order_relaxed);
-            }
         }
     };
 
@@ -502,7 +518,7 @@ int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t initial_channel) {
             });
             current_rx_ch.store(seek_ch, std::memory_order_relaxed);
             requested_rx_ch.store(seek_ch, std::memory_order_relaxed);
-            std::this_thread::sleep_for(35ms);
+            std::this_thread::sleep_for(120ms); // 120 ms > période Heartbeat (100 ms) pour garantir l'accrochage
         }
 
         auto now = std::chrono::steady_clock::now();
@@ -512,8 +528,10 @@ int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t initial_channel) {
             uint64_t dups = rx_dup_pkts.exchange(0);
             uint64_t kbps = (rx_bytes.exchange(0) * 8) / 1000;
             int rssi = last_rssi.load(std::memory_order_relaxed);
+            bool linked = (now_ms() - last_valid_rx_ms.load(std::memory_order_relaxed)) < 500;
 
             std::cout << "[RX CH" << static_cast<int>(current_rx_ch.load())
+                      << (linked ? " | LIE" : " | RECHERCHE")
                       << "] Utiles: " << uniq << " pkt/s | Doublons FEC: " << dups
                       << " pkt/s | Debit: " << kbps << " kbps | RSSI: " << rssi << "\n";
         }
@@ -526,14 +544,36 @@ int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t initial_channel) {
     return 0;
 }
 
+libusb_device_handle* open_adapter_by_index(libusb_context* ctx, uint16_t vid, uint16_t pid, int target_idx) {
+    libusb_device** list = nullptr;
+    ssize_t cnt = libusb_get_device_list(ctx, &list);
+    libusb_device_handle* found_handle = nullptr;
+    int match_idx = 0;
+
+    for (ssize_t i = 0; i < cnt; ++i) {
+        libusb_device_descriptor desc{};
+        if (libusb_get_device_descriptor(list[i], &desc) == 0 &&
+            desc.idVendor == vid && desc.idProduct == pid) {
+            if (match_idx == target_idx) {
+                libusb_open(list[i], &found_handle);
+                break;
+            }
+            match_idx++;
+        }
+    }
+    if (list) libusb_free_device_list(list, 1);
+    return found_handle;
+}
+
 int main(int argc, char* argv[]) {
     if (argc < 2) {
-        std::cerr << "Usage : " << argv[0] << " <tx|rx> [canal_5ghz]\n";
+        std::cerr << "Usage : " << argv[0] << " <tx|rx> [canal_5ghz] [index_usb]\n";
         return 1;
     }
 
     std::string mode = argv[1];
     uint8_t channel = (argc >= 3) ? static_cast<uint8_t>(std::stoi(argv[2])) : 140;
+    int usb_index = (argc >= 4) ? std::stoi(argv[3]) : 0;
 
     std::signal(SIGINT, handle_sigint);
     std::signal(SIGTERM, handle_sigint);
@@ -541,9 +581,9 @@ int main(int argc, char* argv[]) {
     UsbSession usb;
     if (libusb_init(&usb.ctx) < 0) return 1;
 
-    usb.handle = libusb_open_device_with_vid_pid(usb.ctx, 0x0b05, 0x17d2);
+    usb.handle = open_adapter_by_index(usb.ctx, 0x0b05, 0x17d2, usb_index);
     if (!usb.handle) {
-        std::cerr << "Adaptateur 0b05:17d2 introuvable\n";
+        std::cerr << "Adaptateur 0b05:17d2 (index " << usb_index << ") introuvable\n";
         return 1;
     }
 
@@ -578,3 +618,4 @@ int main(int argc, char* argv[]) {
     dev.reset();
     return ret;
 }
+
