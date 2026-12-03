@@ -8,26 +8,26 @@ Lancement Master (TX + Scan + Auto-MCS + Auto-Switch) :
 Lancement Receiver (RX + Télémétrie RSSI + Suivi auto) :
 ./ultrascan_link rx [canal_initial] [index_usb]
 
---- Pipelines GStreamer TX (Émetteur - Sans balayage gris) ---
+--- Pipelines GStreamer TX (Émetteur H.264 basse latence et robuste) ---
 
 Option 1 : Caméra USB (V4L2)
 gst-launch-1.0 v4l2src device=/dev/video0 ! \
   videoconvert ! video/x-raw,format=I420,width=640,height=480,framerate=30/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=5 option-string="repeat-headers=1:aud=1:scenecut=0:vbv-bufsize=500:vbv-maxrate=2000" ! \
-  rtph265pay config-interval=1 pt=96 mtu=1300 ! \
+  x264enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=15 vbv-bufsize=500 ! \
+  rtph264pay config-interval=1 pt=96 mtu=1300 ! \
   udpsink host=127.0.0.1 port=5600 sync=false
 
 Option 2 : Mire de test (720p30)
 gst-launch-1.0 -e videotestsrc is-live=true pattern=ball ! \
   video/x-raw,width=1280,height=720,framerate=30/1,format=I420 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=5 option-string="repeat-headers=1:aud=1:scenecut=0:vbv-bufsize=500:vbv-maxrate=2000" ! \
-  rtph265pay config-interval=1 pt=96 mtu=1300 ! \
+  x264enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=15 vbv-bufsize=500 ! \
+  rtph264pay config-interval=1 pt=96 mtu=1300 ! \
   udpsink host=127.0.0.1 port=5600 sync=false
 
---- Pipeline GStreamer RX (Récepteur - JitterBuffer + Négociation auto) ---
-gst-launch-1.0 udpsrc port=5601 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
-  rtpjitterbuffer latency=30 drop-on-latency=true ! \
-  rtph265depay ! h265parse ! avdec_h265 ! \
+--- Pipeline GStreamer RX (Récepteur H.264 + JitterBuffer) ---
+gst-launch-1.0 udpsrc port=5601 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=96" ! \
+  rtpjitterbuffer latency=40 drop-on-latency=true ! \
+  rtph264depay ! h264parse ! avdec_h264 ! \
   videoconvert ! autovideosink sync=false
 */
 
@@ -64,7 +64,7 @@ using namespace std::chrono_literals;
 constexpr size_t NUM_5G_CHANNELS = 25;
 constexpr int64_t PLL_SETTLE_US = 250;
 constexpr int64_t PLL_RETURN_SETTLE_US = 450;
-constexpr int64_t DWELL_TIME_US = 1500;
+constexpr int64_t DWELL_TIME_US = 1000;
 constexpr uint16_t UDP_TX_PORT = 5600;
 constexpr uint16_t UDP_RX_PORT = 5601;
 constexpr size_t MAX_FRAME_SIZE = 1600;
@@ -222,7 +222,7 @@ inline void build_control_frame(uint8_t* buf, uint16_t seq, LinkMsgType type, ui
     std::memcpy(buf + sizeof(RadiotapHeader) + sizeof(Ieee80211Header), &lhdr, sizeof(LinkControlHeader));
 }
 // ============================================================================
-// MODE MASTER : Émission vidéo + Auto-MCS 20 MHz + Micro-scan TDM haute vitesse
+// MODE MASTER : Émission vidéo + Auto-MCS 20 MHz + Micro-scan adaptatif
 // ============================================================================
 int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_ch) {
     std::atomic<uint8_t> active_channel{initial_ch};
@@ -296,7 +296,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
 
         while (g_running.load(std::memory_order_relaxed)) {
             if (g_scanning.load(std::memory_order_relaxed)) {
-                std::this_thread::sleep_for(500us);
+                std::this_thread::sleep_for(300us);
                 continue;
             }
 
@@ -397,20 +397,28 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
     }
 
     std::cout << "[MASTER TX] Demarrage sur CH" << static_cast<int>(initial_ch)
-              << " (20 MHz | Auto-MCS | Auto-Switch Haute Reactivite)...\n";
+              << " (20 MHz | Auto-MCS | Scan Adaptatif Non-Bloquant)...\n";
 
     size_t probe_idx = 0;
     uint64_t step = 0;
-    int cooldown_steps = 10;
+    int cooldown_steps = 8;
     int mcs_up_streak = 0;
     int fb_loss_streak = 0;
     int cur_ch_idx = 0;
     for (size_t i = 0; i < NUM_5G_CHANNELS; ++i) {
         if (CHANNELS_5G[i] == initial_ch) cur_ch_idx = static_cast<int>(i);
     }
+    auto last_log_time = std::chrono::steady_clock::now();
 
     while (g_running.load(std::memory_order_relaxed)) {
-        std::this_thread::sleep_for(80ms);
+        uint8_t cur_ch = active_channel.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < NUM_5G_CHANNELS; ++i) {
+            if (CHANNELS_5G[i] == cur_ch) { cur_ch_idx = static_cast<int>(i); break; }
+        }
+
+        // Cadence adaptative : calme (180 ms) si canal propre, rapide (60 ms) dès qu'un bruit apparaît
+        bool alert_mode = (ema_scores[cur_ch_idx] > 40.0f);
+        std::this_thread::sleep_for(alert_mode ? 60ms : 180ms);
         if (!g_running.load(std::memory_order_relaxed)) break;
 
         // 1. Gestion Auto-MCS avec hystérésis et tolérance de 2000 ms
@@ -435,7 +443,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             std::cout << ">>> [AUTO-MCS] Baisse rapide : MCS " << static_cast<int>(cur_mcs)
                       << " -> MCS " << static_cast<int>(desired_mcs) << " (RSSI=" << rssi_val << ") <<<\n";
         } else if (desired_mcs > cur_mcs) {
-            if (++mcs_up_streak >= 18) {
+            if (++mcs_up_streak >= 10) {
                 mcs_up_streak = 0;
                 uint8_t next_mcs = cur_mcs + 1;
                 std::lock_guard<std::mutex> lk(radio_mtx);
@@ -448,22 +456,19 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             mcs_up_streak = 0;
         }
 
-        // 2. Double mesure : Canal actif en continu + 1 canal candidat en rotation
-        uint8_t cur_ch = active_channel.load(std::memory_order_relaxed);
-        for (size_t i = 0; i < NUM_5G_CHANNELS; ++i) {
-            if (CHANNELS_5G[i] == cur_ch) { cur_ch_idx = static_cast<int>(i); break; }
-        }
+        // 2. Lecture instantanée non-bloquante du canal actif + sonde courte (1 ms) du canal candidat
         int probe_ch = CHANNELS_5G[probe_idx];
-
         decltype(rtl->GetRxEnergy(true)) e_cur{}, e_probe{};
-        g_scanning.store(true, std::memory_order_relaxed);
+
         {
             std::lock_guard<std::mutex> lk(radio_mtx);
-            (void)rtl->GetRxEnergy(true);
-            precise_wait_us(DWELL_TIME_US);
-            e_cur = rtl->GetRxEnergy(true);
+            e_cur = rtl->GetRxEnergy(true); // Lecture directe sans couper l'émission vidéo
+        }
 
-            if (probe_ch != cur_ch) {
+        if (probe_ch != cur_ch) {
+            g_scanning.store(true, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lk(radio_mtx);
                 rtl->FastRetune(static_cast<uint8_t>(probe_ch), true);
                 precise_wait_us(PLL_SETTLE_US);
                 (void)rtl->GetRxEnergy(true);
@@ -471,20 +476,19 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                 e_probe = rtl->GetRxEnergy(true);
                 rtl->FastRetune(cur_ch, true);
                 precise_wait_us(PLL_RETURN_SETTLE_US);
-            } else {
-                e_probe = e_cur;
             }
+            g_scanning.store(false, std::memory_order_relaxed);
+        } else {
+            e_probe = e_cur;
         }
-        g_scanning.store(false, std::memory_order_relaxed);
 
-        // Mise à jour score canal actif (70% instantané pour détecter le bruit en < 250 ms)
         float raw_cur = ((e_cur.cca_ofdm + e_cur.cca_cck) * 2.5f) + ((e_cur.fa_ofdm + e_cur.fa_cck) * 1.5f);
         float score_cur = std::min(raw_cur, 500.0f);
         state[cur_ch_idx].score = score_cur;
-        ema_scores[cur_ch_idx] = (step == 0) ? score_cur : (0.30f * ema_scores[cur_ch_idx] + 0.70f * score_cur);
+        ema_scores[cur_ch_idx] = (step == 0) ? score_cur : (0.35f * ema_scores[cur_ch_idx] + 0.65f * score_cur);
 
         if (probe_ch != cur_ch) {
-            float raw_p = ((e_probe.cca_ofdm + e_probe.cca_cck) * 2.5f) + ((e_probe.fa_ofdm + e_probe.fa_cck) * 1.5f);
+            float raw_p = (((e_probe.cca_ofdm + e_probe.cca_cck) * 2.5f) + ((e_probe.fa_ofdm + e_probe.fa_cck) * 1.5f)) * 1.5f;
             float score_p = std::min(raw_p, 500.0f);
             state[probe_idx].score = score_p;
             ema_scores[probe_idx] = (step < NUM_5G_CHANNELS) ? score_p : (0.50f * ema_scores[probe_idx] + 0.50f * score_p);
@@ -492,7 +496,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
 
         probe_idx = (probe_idx + 1) % NUM_5G_CHANNELS;
         step++;
-        // 3. Évaluation immédiate à chaque pas (80 ms)
+        // 3. Évaluation continue à chaque pas
         std::array<ScanResult, NUM_5G_CHANNELS> results = state;
         float current_ch_cost = 999999.0f;
 
@@ -509,7 +513,9 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
         std::sort(results.begin(), results.end(),
             [](const auto& a, const auto& b) { return a.total_cost < b.total_cost; });
 
-        if (probe_idx == 0) {
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_log_time >= 2s) {
+            last_log_time = now;
             uint64_t pkts = tx_packets.exchange(0);
             uint64_t kbps = (tx_bytes.exchange(0) * 8) / 2000;
 
@@ -542,7 +548,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             }
         }
 
-        // Réaction immédiate (< 250 ms) sur vrai brouillage (c > 85) avec un gain net (>= 20 pts)
+        // Réaction immédiate sur brouillage net (c > 85) avec un gain >= 20 pts
         bool channel_noisy = (best_candidate != nullptr) && (
             (current_ch_cost > 85.0f &&
              best_candidate->total_cost < current_ch_cost * 0.70f &&
@@ -592,7 +598,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             }
             g_scanning.store(false, std::memory_order_relaxed);
             fb_loss_streak = 0;
-            cooldown_steps = 50; // ~4.0s de stabilisation après chaque saut
+            cooldown_steps = 25;
         }
     }
 
