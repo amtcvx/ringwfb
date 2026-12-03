@@ -26,7 +26,6 @@ Pipeline GStreamer RX (Récepteur) :
 gst-launch-1.0 udpsrc port=5601 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
   rtph265depay ! avdec_h265 ! videoconvert ! autovideosink sync=false
 */
-
 #include <iostream>
 #include <array>
 #include <vector>
@@ -64,6 +63,16 @@ constexpr uint16_t UDP_TX_PORT = 5600;
 constexpr uint16_t UDP_RX_PORT = 5601;
 
 constexpr std::array<uint8_t, 6> LINK_MAC = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+constexpr std::array<int, NUM_5G_CHANNELS> CHANNELS_5G = {
+    36, 40, 44, 48, 52, 56, 60, 64,
+    100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
+    149, 153, 157, 161, 165
+};
+
+enum class LinkMsgType : uint8_t {
+    VIDEO_DATA = 0x01,
+    CHAN_SWITCH = 0xFF
+};
 
 #pragma pack(push, 1)
 struct RadiotapHeader {
@@ -83,6 +92,11 @@ struct Ieee80211Header {
     uint8_t  addr2[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55}; // Source MAC
     uint8_t  addr3[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55}; // BSSID
     uint16_t seq_ctrl = 0;
+};
+
+struct LinkControlHeader {
+    uint8_t msg_type;       // LinkMsgType
+    uint8_t target_channel; // Canal actif ou futur canal cible
 };
 #pragma pack(pop)
 
@@ -136,12 +150,12 @@ constexpr int channel_to_freq_mhz(int ch) {
 }
 
 // ============================================================================
-// MODE MASTER : Émission vidéo + Micro-scan spectral TDM
+// MODE MASTER : Émission vidéo + Micro-scan TDM + Synchronisation canal
 // ============================================================================
 int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_ch) {
     std::atomic<uint8_t> active_channel{initial_ch};
     dev->InitWrite(SelectedChannel{
-        .Channel = active_channel.load(),
+        .Channel = initial_ch,
         .ChannelOffset = 0,
         .ChannelWidth = CHANNEL_WIDTH_20
     });
@@ -172,27 +186,30 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
 
     timeval tv{0, 1000};
     setsockopt(udp_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
     std::mutex radio_mtx;
     std::atomic<uint64_t> tx_packets{0};
     std::atomic<uint64_t> tx_bytes{0};
+    std::atomic<bool> clear_retry_flag{false};
 
     std::thread tx_thread([&]() {
         std::array<uint8_t, 1600> frame_buf{};
         std::deque<DelayedPacket> retry_queue;
         RadiotapHeader rtap{};
         Ieee80211Header dot11{};
+        LinkControlHeader link_hdr{};
         std::memcpy(dot11.addr2, LINK_MAC.data(), 6);
         std::memcpy(dot11.addr3, LINK_MAC.data(), 6);
 
         uint16_t seq_num = 0;
-        constexpr size_t hdr_size = sizeof(RadiotapHeader) + sizeof(Ieee80211Header);
+        constexpr size_t hdr_size = sizeof(RadiotapHeader) + sizeof(Ieee80211Header) + sizeof(LinkControlHeader);
         std::memcpy(frame_buf.data(), &rtap, sizeof(RadiotapHeader));
 
         while (g_running.load(std::memory_order_relaxed)) {
-            auto now = std::chrono::steady_clock::now();
+            if (clear_retry_flag.exchange(false, std::memory_order_relaxed)) {
+                retry_queue.clear();
+            }
 
-            // 1. Envoi des copies décalées de 8 ms (même seq_ctrl pour déduplication RX)
+            auto now = std::chrono::steady_clock::now();
             while (!retry_queue.empty() && retry_queue.front().send_at <= now) {
                 auto& item = retry_queue.front();
                 {
@@ -204,13 +221,17 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                 retry_queue.pop_front();
             }
 
-            // 2. Réception d'un nouveau paquet UDP
             ssize_t n = recv(udp_fd, frame_buf.data() + hdr_size, frame_buf.size() - hdr_size, 0);
             if (n <= 0) continue;
 
             const size_t total_len = hdr_size + static_cast<size_t>(n);
             dot11.seq_ctrl = (seq_num++ & 0x0FFF) << 4;
+            link_hdr.msg_type = static_cast<uint8_t>(LinkMsgType::VIDEO_DATA);
+            link_hdr.target_channel = active_channel.load(std::memory_order_relaxed);
+
             std::memcpy(frame_buf.data() + sizeof(RadiotapHeader), &dot11, sizeof(Ieee80211Header));
+            std::memcpy(frame_buf.data() + sizeof(RadiotapHeader) + sizeof(Ieee80211Header),
+                        &link_hdr, sizeof(LinkControlHeader));
 
             {
                 std::lock_guard<std::mutex> lk(radio_mtx);
@@ -230,18 +251,12 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
         }
     });
 
-    constexpr std::array<int, NUM_5G_CHANNELS> channels = {
-        36, 40, 44, 48, 52, 56, 60, 64,
-        100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
-        149, 153, 157, 161, 165
-    };
-
     std::array<std::array<float, NUM_5G_CHANNELS>, NUM_5G_CHANNELS> penalty_matrix{};
     for (size_t i = 0; i < NUM_5G_CHANNELS; ++i) {
-        int fi = channel_to_freq_mhz(channels[i]);
+        int fi = channel_to_freq_mhz(CHANNELS_5G[i]);
         for (size_t j = 0; j < NUM_5G_CHANNELS; ++j) {
             if (i == j) continue;
-            int df = std::abs(fi - channel_to_freq_mhz(channels[j]));
+            int df = std::abs(fi - channel_to_freq_mhz(CHANNELS_5G[j]));
             if (df <= 20) penalty_matrix[i][j] = 0.50f;
             else if (df <= 40) penalty_matrix[i][j] = 0.15f;
             else if (df <= 80) penalty_matrix[i][j] = 0.03f;
@@ -251,19 +266,21 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
     std::array<ScanResult, NUM_5G_CHANNELS> state{};
     std::array<float, NUM_5G_CHANNELS> ema_scores{};
     for (size_t i = 0; i < NUM_5G_CHANNELS; ++i) {
-        state[i] = ScanResult{channels[i], 0.0f, 0.0f};
+        state[i] = ScanResult{CHANNELS_5G[i], 0.0f, 0.0f};
     }
 
-    std::cout << "[MASTER TX] Ecoute UDP :" << UDP_TX_PORT << " sur CH" << static_cast<int>(initial_ch)
-              << " + Micro-scan TDM actifs...\n";
+    std::cout << "[MASTER TX] Demarrage sur CH" << static_cast<int>(initial_ch)
+              << " (Sync + Auto-Switch actifs)...\n";
+
     size_t probe_idx = 0;
     uint64_t step = 0;
+    int cooldown_cycles = 0;
 
     while (g_running.load(std::memory_order_relaxed)) {
         std::this_thread::sleep_for(150ms);
         if (!g_running.load(std::memory_order_relaxed)) break;
 
-        int probe_ch = channels[probe_idx];
+        int probe_ch = CHANNELS_5G[probe_idx];
         uint8_t cur_ch = active_channel.load(std::memory_order_relaxed);
 
         decltype(rtl->GetRxEnergy(true)) e{};
@@ -293,6 +310,8 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
 
         if (probe_idx == 0) {
             std::array<ScanResult, NUM_5G_CHANNELS> results = state;
+            float current_ch_cost = 999999.0f;
+
             for (size_t i = 0; i < NUM_5G_CHANNELS; ++i) {
                 float self_e = 0.6f * results[i].score + 0.4f * ema_scores[i];
                 float pen = 0.0f;
@@ -300,6 +319,9 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                     pen += std::max(state[j].score, ema_scores[j]) * penalty_matrix[i][j];
                 }
                 results[i].total_cost = self_e + pen;
+                if (results[i].channel == cur_ch) {
+                    current_ch_cost = results[i].total_cost;
+                }
             }
 
             std::partial_sort(results.begin(), results.begin() + 3, results.end(),
@@ -309,12 +331,51 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             uint64_t kbps = (tx_bytes.exchange(0) * 8) / 3750;
 
             std::cout << "[MASTER CH" << static_cast<int>(cur_ch)
+                      << " (c=" << static_cast<int>(std::round(current_ch_cost)) << ")"
                       << " | " << (pkts / 4) << " pkt/s | " << kbps << " kbps] Top 3 : ";
             for (size_t i = 0; i < 3; ++i) {
                 std::cout << "CH" << results[i].channel
                           << "(c=" << static_cast<int>(std::round(results[i].total_cost)) << ") ";
             }
             std::cout << "\n";
+
+            if (cooldown_cycles > 0) {
+                cooldown_cycles--;
+            } else if (results[0].channel != cur_ch &&
+                       results[0].total_cost < current_ch_cost * 0.75f &&
+                       (current_ch_cost - results[0].total_cost) > 15.0f) {
+
+                uint8_t next_ch = static_cast<uint8_t>(results[0].channel);
+                std::cout << ">>> [MASTER] BASCULEMENT SYNCHRONISE : CH"
+                          << static_cast<int>(cur_ch) << " -> CH" << static_cast<int>(next_ch) << " <<<\n";
+
+                std::array<uint8_t, sizeof(RadiotapHeader) + sizeof(Ieee80211Header) + sizeof(LinkControlHeader)> ctrl_pkt{};
+                RadiotapHeader rtap{};
+                Ieee80211Header dot11{};
+                std::memcpy(dot11.addr2, LINK_MAC.data(), 6);
+                std::memcpy(dot11.addr3, LINK_MAC.data(), 6);
+                LinkControlHeader lhdr{static_cast<uint8_t>(LinkMsgType::CHAN_SWITCH), next_ch};
+
+                std::memcpy(ctrl_pkt.data(), &rtap, sizeof(RadiotapHeader));
+                std::memcpy(ctrl_pkt.data() + sizeof(RadiotapHeader), &dot11, sizeof(Ieee80211Header));
+                std::memcpy(ctrl_pkt.data() + sizeof(RadiotapHeader) + sizeof(Ieee80211Header), &lhdr, sizeof(LinkControlHeader));
+
+                {
+                    std::lock_guard<std::mutex> lk(radio_mtx);
+                    for (int b = 0; b < 12; ++b) {
+                        dev->send_packet(ctrl_pkt.data(), ctrl_pkt.size());
+                        precise_wait_us(1000);
+                    }
+                    dev->SetMonitorChannel(SelectedChannel{
+                        .Channel = next_ch,
+                        .ChannelOffset = 0,
+                        .ChannelWidth = CHANNEL_WIDTH_20
+                    });
+                    active_channel.store(next_ch, std::memory_order_relaxed);
+                    clear_retry_flag.store(true, std::memory_order_relaxed);
+                }
+                cooldown_cycles = 2;
+            }
         }
     }
 
@@ -322,11 +383,10 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
     close(udp_fd);
     return 0;
 }
-
 // ============================================================================
-// MODE RECEIVER : Réception Monitor, Déduplication FEC et Sortie UDP
+// MODE RECEIVER : Suivi dynamique du canal + Balayage de secours
 // ============================================================================
-int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t rx_channel) {
+int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t initial_channel) {
     int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
     int sndbuf = 1024 * 1024;
     setsockopt(udp_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
@@ -336,10 +396,19 @@ int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t rx_channel) {
     dest_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     dest_addr.sin_port = htons(UDP_RX_PORT);
 
+    std::atomic<uint8_t> current_rx_ch{initial_channel};
+    std::atomic<uint8_t> requested_rx_ch{initial_channel};
     std::atomic<uint64_t> rx_unique_pkts{0};
     std::atomic<uint64_t> rx_dup_pkts{0};
     std::atomic<uint64_t> rx_bytes{0};
     std::atomic<int> last_rssi{0};
+    std::atomic<int64_t> last_valid_rx_ms{0};
+
+    auto now_ms = []() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    last_valid_rx_ms.store(now_ms(), std::memory_order_relaxed);
 
     std::array<uint32_t, 4096> seen_gen{};
     uint32_t current_gen = 1;
@@ -350,24 +419,27 @@ int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t rx_channel) {
         if (pkt.RxAtrib.crc_err) return;
 
         size_t total_len = pkt.Data.size();
-        if (pkt.RxAtrib.fcs_present && total_len >= 4) {
-            total_len -= 4;
-        }
-
-        if (total_len <= sizeof(Ieee80211Header)) return;
+        if (pkt.RxAtrib.fcs_present && total_len >= 4) total_len -= 4;
+        if (total_len < sizeof(Ieee80211Header) + sizeof(LinkControlHeader)) return;
 
         const uint8_t* raw = pkt.Data.data();
         const auto* dot11 = reinterpret_cast<const Ieee80211Header*>(raw);
-
-        // Filtre sur l'adresse MAC du lien vidéo
         if (std::memcmp(dot11->addr2, LINK_MAC.data(), 6) != 0) return;
 
-        uint16_t seq = (dot11->seq_ctrl >> 4) & 0x0FFF;
+        last_valid_rx_ms.store(now_ms(), std::memory_order_relaxed);
 
-        if (last_seq != 0xFFFF && last_seq > 3500 && seq < 500) {
-            current_gen++;
+        const auto* lhdr = reinterpret_cast<const LinkControlHeader*>(raw + sizeof(Ieee80211Header));
+        uint8_t cur = current_rx_ch.load(std::memory_order_relaxed);
+
+        if (lhdr->target_channel != 0 && lhdr->target_channel != cur) {
+            requested_rx_ch.store(lhdr->target_channel, std::memory_order_relaxed);
+        }
+        if (lhdr->msg_type == static_cast<uint8_t>(LinkMsgType::CHAN_SWITCH)) {
+            return;
         }
 
+        uint16_t seq = (dot11->seq_ctrl >> 4) & 0x0FFF;
+        if (last_seq != 0xFFFF && last_seq > 3500 && seq < 500) current_gen++;
         if (seen_gen[seq] == current_gen) {
             rx_dup_pkts.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -375,45 +447,76 @@ int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t rx_channel) {
         seen_gen[seq] = current_gen;
         last_seq = seq;
 
-        const uint8_t* payload = raw + sizeof(Ieee80211Header);
-        size_t payload_len = total_len - sizeof(Ieee80211Header);
-
-        if (payload_len > 0) {
+        constexpr size_t full_hdr = sizeof(Ieee80211Header) + sizeof(LinkControlHeader);
+        if (total_len > full_hdr) {
+            const uint8_t* payload = raw + full_hdr;
+            size_t payload_len = total_len - full_hdr;
             sendto(udp_fd, payload, payload_len, 0,
                    reinterpret_cast<const sockaddr*>(&dest_addr), sizeof(dest_addr));
             rx_unique_pkts.fetch_add(1, std::memory_order_relaxed);
             rx_bytes.fetch_add(payload_len, std::memory_order_relaxed);
 
             if (pkt.RxAtrib.physt) {
-                int rssi = std::max(pkt.RxAtrib.rssi[0], pkt.RxAtrib.rssi[1]);
-                last_rssi.store(rssi, std::memory_order_relaxed);
+                last_rssi.store(std::max(pkt.RxAtrib.rssi[0], pkt.RxAtrib.rssi[1]), std::memory_order_relaxed);
             }
         }
     };
 
-    std::cout << "[RECEIVER RX] Ecoute sur CH" << static_cast<int>(rx_channel)
-              << " -> Sortie UDP 127.0.0.1:" << UDP_RX_PORT << "...\n";
+    std::cout << "[RECEIVER RX] Ecoute sur CH" << static_cast<int>(initial_channel)
+              << " -> Sortie UDP :" << UDP_RX_PORT << " (Suivi auto actif)...\n";
 
     std::thread rx_worker([&]() {
         dev->Init(packet_callback, SelectedChannel{
-            .Channel = rx_channel,
+            .Channel = initial_channel,
             .ChannelOffset = 0,
             .ChannelWidth = CHANNEL_WIDTH_20
         });
     });
 
+    size_t scan_idx = 0;
+    auto last_log = std::chrono::steady_clock::now();
+
     while (g_running.load(std::memory_order_relaxed)) {
-        std::this_thread::sleep_for(1s);
-        if (!g_running.load(std::memory_order_relaxed)) break;
+        std::this_thread::sleep_for(5ms);
 
-        uint64_t uniq = rx_unique_pkts.exchange(0);
-        uint64_t dups = rx_dup_pkts.exchange(0);
-        uint64_t kbps = (rx_bytes.exchange(0) * 8) / 1000;
-        int rssi = last_rssi.load(std::memory_order_relaxed);
+        uint8_t cur = current_rx_ch.load(std::memory_order_relaxed);
+        uint8_t req = requested_rx_ch.load(std::memory_order_relaxed);
 
-        std::cout << "[RX CH" << static_cast<int>(rx_channel)
-                  << "] Utiles: " << uniq << " pkt/s | Doublons FEC: " << dups
-                  << " pkt/s | Debit: " << kbps << " kbps | RSSI: " << rssi << "\n";
+        if (req != cur) {
+            std::cout << ">>> [RECEIVER] SUIVI CANAL : CH" << static_cast<int>(cur)
+                      << " -> CH" << static_cast<int>(req) << " <<<\n";
+            dev->SetMonitorChannel(SelectedChannel{
+                .Channel = req,
+                .ChannelOffset = 0,
+                .ChannelWidth = CHANNEL_WIDTH_20
+            });
+            current_rx_ch.store(req, std::memory_order_relaxed);
+            last_valid_rx_ms.store(now_ms(), std::memory_order_relaxed);
+        } else if (now_ms() - last_valid_rx_ms.load(std::memory_order_relaxed) > 1500) {
+            uint8_t seek_ch = static_cast<uint8_t>(CHANNELS_5G[scan_idx]);
+            scan_idx = (scan_idx + 1) % NUM_5G_CHANNELS;
+            dev->SetMonitorChannel(SelectedChannel{
+                .Channel = seek_ch,
+                .ChannelOffset = 0,
+                .ChannelWidth = CHANNEL_WIDTH_20
+            });
+            current_rx_ch.store(seek_ch, std::memory_order_relaxed);
+            requested_rx_ch.store(seek_ch, std::memory_order_relaxed);
+            std::this_thread::sleep_for(35ms);
+        }
+
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_log >= 1s) {
+            last_log = now;
+            uint64_t uniq = rx_unique_pkts.exchange(0);
+            uint64_t dups = rx_dup_pkts.exchange(0);
+            uint64_t kbps = (rx_bytes.exchange(0) * 8) / 1000;
+            int rssi = last_rssi.load(std::memory_order_relaxed);
+
+            std::cout << "[RX CH" << static_cast<int>(current_rx_ch.load())
+                      << "] Utiles: " << uniq << " pkt/s | Doublons FEC: " << dups
+                      << " pkt/s | Debit: " << kbps << " kbps | RSSI: " << rssi << "\n";
+        }
     }
 
     dev->StopRxLoop();
@@ -423,27 +526,14 @@ int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t rx_channel) {
     return 0;
 }
 
-// ============================================================================
-// POINT D'ENTRÉE PRINCIPAL
-// ============================================================================
 int main(int argc, char* argv[]) {
     if (argc < 2) {
-        std::cerr << "Usage : " << argv[0] << " <tx|rx> [canal_5ghz]\n"
-                  << "  tx : Mode Master (Emission UDP :" << UDP_TX_PORT << " + Scan spectre)\n"
-                  << "  rx : Mode Receiver (Reception Monitor -> UDP :" << UDP_RX_PORT << ")\n";
+        std::cerr << "Usage : " << argv[0] << " <tx|rx> [canal_5ghz]\n";
         return 1;
     }
 
     std::string mode = argv[1];
-    if (mode != "tx" && mode != "rx") {
-        std::cerr << "Mode invalide : '" << mode << "'. Utilisez 'tx' ou 'rx'.\n";
-        return 1;
-    }
-
-    uint8_t channel = 140;
-    if (argc >= 3) {
-        channel = static_cast<uint8_t>(std::stoi(argv[2]));
-    }
+    uint8_t channel = (argc >= 3) ? static_cast<uint8_t>(std::stoi(argv[2])) : 140;
 
     std::signal(SIGINT, handle_sigint);
     std::signal(SIGTERM, handle_sigint);
@@ -451,7 +541,6 @@ int main(int argc, char* argv[]) {
     UsbSession usb;
     if (libusb_init(&usb.ctx) < 0) return 1;
 
-    // ASUS USB-AC56 (RTL8812AU)
     usb.handle = libusb_open_device_with_vid_pid(usb.ctx, 0x0b05, 0x17d2);
     if (!usb.handle) {
         std::cerr << "Adaptateur 0b05:17d2 introuvable\n";
@@ -472,21 +561,20 @@ int main(int argc, char* argv[]) {
     devourer::DeviceConfig cfg;
     auto dev = driver.CreateRadio(usb.handle, usb.ctx, nullptr, cfg);
     auto* rtl = dev ? dynamic_cast<IRtlRadio*>(dev.get()) : nullptr;
-    if (!rtl) {
-        std::cerr << "Erreur initialisation radio RTL8812AU\n";
-        return 1;
-    }
+    if (!rtl) return 1;
 
     int ret = 0;
     if (mode == "tx") {
         ret = run_master_tx(dev, rtl, channel);
         dev->Stop();
-    } else {
+    } else if (mode == "rx") {
         ret = run_receiver_rx(dev, channel);
+    } else {
+        std::cerr << "Mode invalide : " << mode << "\n";
+        ret = 1;
     }
 
     std::cout << "\nArret propre...\n";
     dev.reset();
     return ret;
 }
-
