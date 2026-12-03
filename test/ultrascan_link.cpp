@@ -13,14 +13,14 @@ Lancement Receiver (RX + Télémétrie RSSI + Suivi auto) :
 Option 1 : Caméra USB (V4L2)
 gst-launch-1.0 v4l2src device=/dev/video0 ! \
   videoconvert ! video/x-raw,format=I420,width=640,height=480,framerate=30/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 vbv-bufsize=500 key-int-max=10 option-string="repeat-headers=1:aud=1" ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=10 option-string="repeat-headers=1:aud=1:vbv-bufsize=500:vbv-maxrate=2000" ! \
   rtph265pay config-interval=1 pt=96 mtu=1300 ! \
   udpsink host=127.0.0.1 port=5600 sync=false
 
 Option 2 : Mire de test (720p30)
 gst-launch-1.0 -e videotestsrc is-live=true pattern=ball ! \
   video/x-raw,width=1280,height=720,framerate=30/1,format=I420 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 vbv-bufsize=500 key-int-max=10 option-string="repeat-headers=1:aud=1" ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=10 option-string="repeat-headers=1:aud=1:vbv-bufsize=500:vbv-maxrate=2000" ! \
   rtph265pay config-interval=1 pt=96 mtu=1300 ! \
   udpsink host=127.0.0.1 port=5600 sync=false
 
@@ -30,6 +30,7 @@ gst-launch-1.0 udpsrc port=5601 caps="application/x-rtp,media=video,clock-rate=9
   rtph265depay ! h265parse ! avdec_h265 output-corrupt=false ! \
   videoconvert ! video/x-raw,format=BGRx ! \
   autovideosink sync=false
+
 */
 
 #include <iostream>
