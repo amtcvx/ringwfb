@@ -136,6 +136,8 @@ struct UsbSession {
     }
 };
 static std::atomic<bool> g_running{true};
+static std::atomic<bool> g_scanning{false};
+
 void handle_sigint(int) { g_running.store(false, std::memory_order_relaxed); }
 
 inline int64_t now_ms() {
@@ -293,12 +295,18 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
         pollfd pfd{udp_fd, POLLIN, 0};
 
         while (g_running.load(std::memory_order_relaxed)) {
+            if (g_scanning.load(std::memory_order_relaxed)) {
+                std::this_thread::sleep_for(500us);
+                continue;
+            }
+
             if (clear_retry_flag.exchange(false, std::memory_order_relaxed)) {
                 retry_queue.clear();
             }
 
             auto now = std::chrono::steady_clock::now();
             while (!retry_queue.empty() && retry_queue.front().send_at <= now) {
+                if (g_scanning.load(std::memory_order_relaxed)) break;
                 auto& item = retry_queue.front();
                 {
                     std::lock_guard<std::mutex> lk(radio_mtx);
@@ -319,7 +327,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             bool received_any = false;
 
             if (ret > 0 && (pfd.revents & POLLIN)) {
-                while (g_running.load(std::memory_order_relaxed)) {
+                while (g_running.load(std::memory_order_relaxed) && !g_scanning.load(std::memory_order_relaxed)) {
                     ssize_t n = recv(udp_fd, frame_buf.data() + FULL_TX_HDR_SIZE, MAX_FRAME_SIZE - FULL_TX_HDR_SIZE, 0);
                     if (n <= 0) break;
 
@@ -356,7 +364,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
 
             if (received_any) {
                 last_heartbeat = std::chrono::steady_clock::now();
-            } else {
+            } else if (!g_scanning.load(std::memory_order_relaxed)) {
                 auto now_hb = std::chrono::steady_clock::now();
                 if (now_hb - last_heartbeat >= 100ms) {
                     last_heartbeat = now_hb;
@@ -437,11 +445,12 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             mcs_up_streak = 0;
         }
 
-        // 2. Micro-scan spectral TDM avec purge des compteurs matériels
+        // 2. Micro-scan spectral TDM avec suspension TX pendant la mesure
         int probe_ch = CHANNELS_5G[probe_idx];
         uint8_t cur_ch = active_channel.load(std::memory_order_relaxed);
 
         decltype(rtl->GetRxEnergy(true)) e{};
+        g_scanning.store(true, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(radio_mtx);
             if (probe_ch != cur_ch) {
@@ -459,6 +468,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                 precise_wait_us(PLL_RETURN_SETTLE_US);
             }
         }
+        g_scanning.store(false, std::memory_order_relaxed);
 
         float raw_score = ((e.cca_ofdm + e.cca_cck) * 2.5f) + ((e.fa_ofdm + e.fa_cck) * 1.5f);
         float score = std::min(raw_score, 500.0f);
@@ -508,10 +518,14 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                 }
             }
 
-            bool channel_noisy = (current_ch_cost > 45.0f &&
-                                  best_candidate != nullptr &&
-                                  best_candidate->total_cost < current_ch_cost * 0.75f &&
-                                  (current_ch_cost - best_candidate->total_cost) > 12.0f);
+            // Double critère : gain relatif (25% si bruit > 45) OU gain absolu (>= 15 pts si bruit > 65)
+            bool channel_noisy = (best_candidate != nullptr) && (
+                (current_ch_cost > 45.0f &&
+                 best_candidate->total_cost < current_ch_cost * 0.75f &&
+                 (current_ch_cost - best_candidate->total_cost) > 12.0f) ||
+                (current_ch_cost > 65.0f &&
+                 (current_ch_cost - best_candidate->total_cost) >= 15.0f)
+            );
 
             bool link_trouble = ((fb_loss_streak >= 3 || (rssi_val > 0 && rssi_val < 65)) &&
                                  best_candidate != nullptr &&
