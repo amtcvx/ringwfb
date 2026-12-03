@@ -525,26 +525,33 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             std::cout << "\n";
         }
 
-        // Sélection du meilleur canal non adjacent (>= 40 MHz d'écart)
+        // Sélection du meilleur canal bien éloigné (>= 100 MHz d'écart, ou >= 40 MHz en dernier recours)
         const ScanResult* best_candidate = nullptr;
         for (const auto& cand : results) {
-            if (std::abs(channel_to_freq_mhz(cand.channel) - channel_to_freq_mhz(cur_ch)) >= 40) {
+            if (std::abs(channel_to_freq_mhz(cand.channel) - channel_to_freq_mhz(cur_ch)) >= 100) {
                 best_candidate = &cand;
                 break;
             }
         }
+        if (best_candidate == nullptr) {
+            for (const auto& cand : results) {
+                if (std::abs(channel_to_freq_mhz(cand.channel) - channel_to_freq_mhz(cur_ch)) >= 40) {
+                    best_candidate = &cand;
+                    break;
+                }
+            }
+        }
 
+        // Réaction immédiate (< 250 ms) sur vrai brouillage (c > 85) avec un gain net (>= 20 pts)
         bool channel_noisy = (best_candidate != nullptr) && (
-            (current_ch_cost > 45.0f &&
-             best_candidate->total_cost < current_ch_cost * 0.75f &&
-             (current_ch_cost - best_candidate->total_cost) > 12.0f) ||
-            (current_ch_cost > 60.0f &&
-             (current_ch_cost - best_candidate->total_cost) >= 12.0f)
+            (current_ch_cost > 85.0f &&
+             best_candidate->total_cost < current_ch_cost * 0.70f &&
+             (current_ch_cost - best_candidate->total_cost) >= 20.0f)
         );
 
-        bool link_trouble = ((fb_loss_streak >= 6 || (rssi_val > 0 && rssi_val < 65)) &&
+        bool link_trouble = ((fb_loss_streak >= 10 || (rssi_val > 0 && rssi_val < 62)) &&
                              best_candidate != nullptr &&
-                             best_candidate->total_cost < current_ch_cost);
+                             (current_ch_cost - best_candidate->total_cost) >= 15.0f);
 
         if (cooldown_steps > 0) {
             cooldown_steps--;
@@ -560,7 +567,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             g_scanning.store(true, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> lk(radio_mtx);
-                for (int b = 0; b < 8; ++b) {
+                for (int b = 0; b < 10; ++b) {
                     uint16_t seq = global_seq.fetch_add(1, std::memory_order_relaxed);
                     build_control_frame(ctrl_pkt.data(), seq, LinkMsgType::CHAN_SWITCH,
                                         next_ch, current_mcs.load());
@@ -575,7 +582,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                 active_channel.store(next_ch, std::memory_order_relaxed);
 
                 precise_wait_us(500);
-                for (int b = 0; b < 4; ++b) {
+                for (int b = 0; b < 5; ++b) {
                     uint16_t seq = global_seq.fetch_add(1, std::memory_order_relaxed);
                     build_control_frame(ctrl_pkt.data(), seq, LinkMsgType::CHAN_SWITCH,
                                         next_ch, current_mcs.load());
@@ -585,7 +592,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             }
             g_scanning.store(false, std::memory_order_relaxed);
             fb_loss_streak = 0;
-            cooldown_steps = 30;
+            cooldown_steps = 50; // ~4.0s de stabilisation après chaque saut
         }
     }
 
