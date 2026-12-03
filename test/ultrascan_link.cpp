@@ -8,19 +8,19 @@ Lancement Master (TX + Scan + Auto-MCS + Auto-Switch) :
 Lancement Receiver (RX + Télémétrie RSSI + Suivi auto) :
 ./ultrascan_link rx [canal_initial] [index_usb]
 
---- Pipelines GStreamer TX (Émetteur - Transition sans image grise / Intra-Refresh) ---
+--- Pipelines GStreamer TX (Émetteur - Sans balayage gris) ---
 
 Option 1 : Caméra USB (V4L2)
 gst-launch-1.0 v4l2src device=/dev/video0 ! \
   videoconvert ! video/x-raw,format=I420,width=640,height=480,framerate=30/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=6 option-string="repeat-headers=1:aud=1:intra-refresh=1:vbv-bufsize=500:vbv-maxrate=2000" ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=5 option-string="repeat-headers=1:aud=1:scenecut=0:vbv-bufsize=500:vbv-maxrate=2000" ! \
   rtph265pay config-interval=1 pt=96 mtu=1300 ! \
   udpsink host=127.0.0.1 port=5600 sync=false
 
 Option 2 : Mire de test (720p30)
 gst-launch-1.0 -e videotestsrc is-live=true pattern=ball ! \
   video/x-raw,width=1280,height=720,framerate=30/1,format=I420 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=6 option-string="repeat-headers=1:aud=1:intra-refresh=1:vbv-bufsize=500:vbv-maxrate=2000" ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=5 option-string="repeat-headers=1:aud=1:scenecut=0:vbv-bufsize=500:vbv-maxrate=2000" ! \
   rtph265pay config-interval=1 pt=96 mtu=1300 ! \
   udpsink host=127.0.0.1 port=5600 sync=false
 
@@ -279,7 +279,6 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
 
     std::atomic<uint64_t> tx_packets{0};
     std::atomic<uint64_t> tx_bytes{0};
-    std::atomic<bool> clear_retry_flag{false};
 
     std::thread tx_thread([&]() {
         std::array<uint8_t, MAX_FRAME_SIZE> frame_buf{};
@@ -301,14 +300,14 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                 continue;
             }
 
-            if (clear_retry_flag.exchange(false, std::memory_order_relaxed)) {
-                retry_queue.clear();
-            }
-
+            // Envoi des copies de redondance (+12 ms) conservées même après un saut de canal
             auto now = std::chrono::steady_clock::now();
             while (!retry_queue.empty() && retry_queue.front().send_at <= now) {
                 if (g_scanning.load(std::memory_order_relaxed)) break;
                 auto& item = retry_queue.front();
+                // Mise à jour du canal actif dans l'en-tête de la copie retransmise
+                item.data[sizeof(RadiotapHeader) + sizeof(Ieee80211Header) + 1] =
+                    active_channel.load(std::memory_order_relaxed);
                 {
                     std::lock_guard<std::mutex> lk(radio_mtx);
                     if (dev->send_packet(item.data.data(), item.len)) {
@@ -353,9 +352,10 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                         }
                     }
 
+                    // Retransmission à +12 ms pour couvrir la fenêtre de basculement (6 ms)
                     if (retry_queue.size() < 256) {
                         DelayedPacket dp{};
-                        dp.send_at = std::chrono::steady_clock::now() + 7ms;
+                        dp.send_at = std::chrono::steady_clock::now() + 12ms;
                         dp.len = total_len;
                         std::memcpy(dp.data.data(), frame_buf.data(), total_len);
                         retry_queue.push_back(std::move(dp));
@@ -559,7 +559,6 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                         .ChannelWidth = CHANNEL_WIDTH_20
                     });
                     active_channel.store(next_ch, std::memory_order_relaxed);
-                    clear_retry_flag.store(true, std::memory_order_relaxed);
 
                     // 3. Stabilisation PLL + balises de présence sur le nouveau canal
                     precise_wait_us(500);
