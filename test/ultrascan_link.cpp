@@ -8,26 +8,28 @@ Lancement Master (TX + Scan + Auto-MCS + Auto-Switch) :
 Lancement Receiver (RX + Télémétrie RSSI + Suivi auto) :
 ./ultrascan_link rx [canal_initial] [index_usb]
 
---- Pipelines GStreamer TX (Émetteur) ---
+--- Pipelines GStreamer TX (Émetteur - Anti-artefacts / CBR) ---
 
 Option 1 : Caméra USB (V4L2)
 gst-launch-1.0 v4l2src device=/dev/video0 ! \
-  video/x-raw,format=YUY2,width=640,height=480,framerate=30/1 ! \
-  videoconvert ! video/x-raw,format=I420 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=3000 key-int-max=15 option-string="repeat-headers=1" ! \
-  rtph265pay config-interval=-1 pt=96 mtu=1350 ! \
+  videoconvert ! video/x-raw,format=I420,width=640,height=480,framerate=30/1 ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 vbv-bufsize=500 key-int-max=10 option-string="repeat-headers=1:aud=1" ! \
+  rtph265pay config-interval=1 pt=96 mtu=1300 ! \
   udpsink host=127.0.0.1 port=5600 sync=false
 
 Option 2 : Mire de test (720p30)
 gst-launch-1.0 -e videotestsrc is-live=true pattern=ball ! \
   video/x-raw,width=1280,height=720,framerate=30/1,format=I420 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=3000 key-int-max=15 option-string="repeat-headers=1" ! \
-  rtph265pay config-interval=-1 pt=96 mtu=1350 ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 vbv-bufsize=500 key-int-max=10 option-string="repeat-headers=1:aud=1" ! \
+  rtph265pay config-interval=1 pt=96 mtu=1300 ! \
   udpsink host=127.0.0.1 port=5600 sync=false
 
---- Pipeline GStreamer RX (Récepteur) ---
+--- Pipeline GStreamer RX (Récepteur - JitterBuffer + Couleurs garanties) ---
 gst-launch-1.0 udpsrc port=5601 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
-  rtph265depay ! avdec_h265 ! videoconvert ! autovideosink sync=false
+  rtpjitterbuffer latency=30 drop-on-latency=true ! \
+  rtph265depay ! h265parse ! avdec_h265 output-corrupt=false ! \
+  videoconvert ! video/x-raw,format=BGRx ! \
+  autovideosink sync=false
 */
 
 #include <iostream>
@@ -540,9 +542,11 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                           << static_cast<int>(cur_ch) << " -> CH" << static_cast<int>(next_ch) << " <<<\n";
 
                 std::array<uint8_t, FULL_TX_HDR_SIZE> ctrl_pkt{};
+                g_scanning.store(true, std::memory_order_relaxed);
                 {
                     std::lock_guard<std::mutex> lk(radio_mtx);
-                    for (int b = 0; b < 15; ++b) {
+                    // Rafale renforcée de 25 trames (~20 ms) pour garantir le basculement sans perte vidéo
+                    for (int b = 0; b < 25; ++b) {
                         uint16_t seq = global_seq.fetch_add(1, std::memory_order_relaxed);
                         build_control_frame(ctrl_pkt.data(), seq, LinkMsgType::CHAN_SWITCH,
                                             next_ch, current_mcs.load());
@@ -557,6 +561,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                     active_channel.store(next_ch, std::memory_order_relaxed);
                     clear_retry_flag.store(true, std::memory_order_relaxed);
                 }
+                g_scanning.store(false, std::memory_order_relaxed);
                 fb_loss_streak = 0;
                 cooldown_cycles = 2;
             }
