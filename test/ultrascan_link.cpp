@@ -27,9 +27,8 @@ gst-launch-1.0 -e videotestsrc is-live=true pattern=ball ! \
 --- Pipeline GStreamer RX (Récepteur - JitterBuffer + Couleurs garanties) ---
 gst-launch-1.0 udpsrc port=5601 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
   rtpjitterbuffer latency=30 drop-on-latency=true ! \
-  rtph265depay ! h265parse ! avdec_h265 output-corrupt=false ! \
-  videoconvert ! video/x-raw,format=BGRx ! \
-  autovideosink sync=false
+  rtph265depay ! h265parse ! avdec_h265 ! \
+  videoconvert ! autovideosink sync=false
 
 */
 
