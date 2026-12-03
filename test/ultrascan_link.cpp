@@ -500,6 +500,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
             uint64_t kbps = (tx_bytes.exchange(0) * 8) / 3750;
 
             std::cout << "[MASTER CH" << static_cast<int>(cur_ch)
+                      << "(c=" << static_cast<int>(std::round(current_ch_cost)) << ")"
                       << " | MCS" << static_cast<int>(current_mcs.load())
                       << " | RSSI_RX:" << rssi_val
                       << " | " << (pkts / 4) << " pkt/s | " << kbps << " kbps] Top 3 : ";
@@ -518,7 +519,6 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
                 }
             }
 
-            // Double critère : gain relatif (25% si bruit > 45) OU gain absolu (>= 15 pts si bruit > 65)
             bool channel_noisy = (best_candidate != nullptr) && (
                 (current_ch_cost > 45.0f &&
                  best_candidate->total_cost < current_ch_cost * 0.75f &&
