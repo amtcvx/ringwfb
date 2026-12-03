@@ -26,6 +26,17 @@ Pipeline GStreamer RX (Récepteur) :
 gst-launch-1.0 udpsrc port=5601 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
   rtph265depay ! avdec_h265 ! videoconvert ! autovideosink sync=false
 */
+/*
+Compilation :
+g++ -std=c++20 -O3 -march=native -flto ultrascan_link.cpp -I../devourer/src -L../devourer/build -ldevourer -lusb-1.0 -lpthread -o ultrascan_link
+
+Lancement Master (TX + Scan + Auto-Switch) :
+./ultrascan_link tx [canal_initial] [index_usb]
+
+Lancement Receiver (RX + Suivi auto + Raccrochage) :
+./ultrascan_link rx [canal_initial] [index_usb]
+*/
+
 #include <iostream>
 #include <array>
 #include <vector>
@@ -78,11 +89,8 @@ enum class LinkMsgType : uint8_t {
 struct RadiotapHeader {
     uint8_t  it_version = 0;
     uint8_t  it_pad = 0;
-    uint16_t it_len = 13;
-    uint32_t it_present = 0x00008000; // IEEE80211_RADIOTAP_TX_FLAGS
-    uint8_t  rate_or_pad = 0;
-    uint16_t tx_flags = 0x0008;       // IEEE80211_RADIOTAP_F_TX_NOACK
-    uint16_t pad2 = 0;
+    uint16_t it_len = 8;
+    uint32_t it_present = 0;
 };
 
 struct Ieee80211Header {
@@ -224,7 +232,6 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
 
             ssize_t n = recv(udp_fd, frame_buf.data() + hdr_size, frame_buf.size() - hdr_size, 0);
             if (n <= 0) {
-                // Balise de présence (Heartbeat) toutes les 100 ms si aucune vidéo n'arrive
                 auto now_hb = std::chrono::steady_clock::now();
                 if (now_hb - last_heartbeat >= 100ms) {
                     last_heartbeat = now_hb;
@@ -293,7 +300,7 @@ int run_master_tx(std::unique_ptr<IRadio>& dev, IRtlRadio* rtl, uint8_t initial_
 
     size_t probe_idx = 0;
     uint64_t step = 0;
-    int cooldown_cycles = 0;
+    int cooldown_cycles = 2; // Stabilise les mesures sur 2 cycles avant le 1er saut
 
     while (g_running.load(std::memory_order_relaxed)) {
         std::this_thread::sleep_for(150ms);
@@ -443,19 +450,23 @@ int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t initial_channel) {
         const auto* dot11 = reinterpret_cast<const Ieee80211Header*>(raw);
         if (std::memcmp(dot11->addr2, LINK_MAC.data(), 6) != 0) return;
 
+        const auto* lhdr = reinterpret_cast<const LinkControlHeader*>(raw + sizeof(Ieee80211Header));
+        if (lhdr->msg_type != static_cast<uint8_t>(LinkMsgType::VIDEO_DATA) &&
+            lhdr->msg_type != static_cast<uint8_t>(LinkMsgType::CHAN_SWITCH)) {
+            return;
+        }
+
         last_valid_rx_ms.store(now_ms(), std::memory_order_relaxed);
         if (pkt.RxAtrib.physt) {
             last_rssi.store(std::max(pkt.RxAtrib.rssi[0], pkt.RxAtrib.rssi[1]), std::memory_order_relaxed);
         }
 
-        const auto* lhdr = reinterpret_cast<const LinkControlHeader*>(raw + sizeof(Ieee80211Header));
         uint8_t cur = current_rx_ch.load(std::memory_order_relaxed);
-
-        if (lhdr->target_channel != 0 && lhdr->target_channel != cur) {
+        if (lhdr->target_channel >= 36 && lhdr->target_channel <= 165 && lhdr->target_channel != cur) {
             requested_rx_ch.store(lhdr->target_channel, std::memory_order_relaxed);
         }
         if (lhdr->msg_type == static_cast<uint8_t>(LinkMsgType::CHAN_SWITCH)) {
-            return; // Heartbeat ou annonce de saut : lien confirmé, pas de payload vidéo
+            return;
         }
 
         uint16_t seq = (dot11->seq_ctrl >> 4) & 0x0FFF;
@@ -518,7 +529,7 @@ int run_receiver_rx(std::unique_ptr<IRadio>& dev, uint8_t initial_channel) {
             });
             current_rx_ch.store(seek_ch, std::memory_order_relaxed);
             requested_rx_ch.store(seek_ch, std::memory_order_relaxed);
-            std::this_thread::sleep_for(120ms); // 120 ms > période Heartbeat (100 ms) pour garantir l'accrochage
+            std::this_thread::sleep_for(120ms);
         }
 
         auto now = std::chrono::steady_clock::now();
