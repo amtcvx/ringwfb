@@ -201,7 +201,7 @@ int main() {
     std::atomic<uint64_t> tx_bytes{0};
     std::atomic<uint64_t> tx_errors{0};
 
-    // Thread TX vidéo haute priorité : 1ère émission immédiate + 2ème émission décalée de 8 ms
+    // Thread TX vidéo haute priorité : 1ère émission immédiate + 2ème émission décalée de 8 ms + Heartbeat
     std::thread tx_thread([&]() {
         set_realtime_priority(60);
 
@@ -217,6 +217,8 @@ int main() {
         pollfd pfd{};
         pfd.fd = udp_fd;
         pfd.events = POLLIN;
+
+        auto last_hb = std::chrono::steady_clock::now();
 
         while (g_running.load(std::memory_order_relaxed)) {
             auto now = std::chrono::steady_clock::now();
@@ -264,6 +266,7 @@ int main() {
                             tx_packets.fetch_add(1, std::memory_order_relaxed);
                             tx_bytes.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
                             sent_immediately = true;
+                            last_hb = std::chrono::steady_clock::now();
                         } else {
                             tx_errors.fetch_add(1, std::memory_order_relaxed);
                         }
@@ -278,6 +281,22 @@ int main() {
                         std::memcpy(dp.data.data(), frame_buf.data(), total_len);
                         retry_queue.push_back(std::move(dp));
                     }
+                }
+            }
+
+            // 4. Balise de présence Heartbeat ("KALV") toutes les 100 ms en l'absence de vidéo
+            auto now_hb = std::chrono::steady_clock::now();
+            if (now_hb - last_hb >= 100ms) {
+                last_hb = now_hb;
+                if (radio_mtx.try_lock()) {
+                    dot11.seq_ctrl = (seq_num++ & 0x0FFF) << 4;
+                    std::memcpy(frame_buf.data() + sizeof(RadiotapHeader), &dot11, sizeof(Ieee80211Header));
+                    uint32_t hb_magic = 0x4B414C56; // "KALV"
+                    std::memcpy(frame_buf.data() + hdr_size, &hb_magic, sizeof(hb_magic));
+                    if (dev->send_packet(frame_buf.data(), hdr_size + sizeof(hb_magic))) {
+                        tx_packets.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    radio_mtx.unlock();
                 }
             }
         }
@@ -344,7 +363,7 @@ int main() {
         active_channel.store(new_ch, std::memory_order_relaxed);
     };
     std::cout << "TX UDP :" << UDP_VIDEO_PORT << " sur CH" << static_cast<int>(INITIAL_TX_CHANNEL)
-              << " + Detection Jam Rapide (<150ms) actifs (Ctrl+C pour arreter)...\n";
+              << " + Heartbeat 100ms + Detection Jam Rapide actifs (Ctrl+C pour arreter)...\n";
 
     size_t probe_idx = 0;
     uint64_t step = 0;
@@ -418,15 +437,15 @@ int main() {
             std::partial_sort(results.begin(), results.begin() + 3, results.end(),
                 [](const auto& a, const auto& b) { return a.total_cost < b.total_cost; });
 
-            // Compteur de brouillage consécutif (2 détections à 100 ms d'intervalle = réaction en 100-150 ms)
-            if (current_ch_cost > 35.0f && results[0].total_cost < (current_ch_cost * 0.65f)) {
+            // Attendre l'initialisation complète des 25 canaux (step >= 50) + seuil de brouillage > 80
+            if (step >= NUM_5G_CHANNELS * 2 && current_ch_cost > 80.0f && results[0].total_cost < (current_ch_cost * 0.60f)) {
                 jam_streak++;
             } else {
                 jam_streak = 0;
             }
 
             auto now = std::chrono::steady_clock::now();
-            bool cooldown_ok = (now - last_switch_time) >= 500ms;
+            bool cooldown_ok = (now - last_switch_time) >= 2000ms;
 
             if (jam_streak >= 2 && cooldown_ok) {
                 uint8_t best_ch = static_cast<uint8_t>(results[0].channel);

@@ -1,5 +1,9 @@
 /*
-g++ -std=c++20 -O3 -march=native -flto ultrascan_rx.cpp -I../devourer/src -L../devourer/build -ldevourer -lusb-1.0 -lpthread -o ultrascan_rx
+g++ -std=c++20 -O3 -march=native -flto ultrascan_rx.cpp \
+  -I../devourer/src \
+  -I../devourer/examples/common \
+  -I/usr/include/libusb-1.0 \
+  -L../devourer/build -ldevourer -lusb-1.0 -lpthread -o ultrascan_rx
 
 Lecture vidéo côté RX avec GStreamer :
 gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
@@ -22,10 +26,12 @@ gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=9
 #include <sys/mman.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <libusb-1.0/libusb.h>
+#include <libusb.h>
 
 #include "WiFiDriver.h"
 #include "DeviceConfig.h"
+#include "DeviceSession.h"
+#include "UsbOpen.h"
 #include "IRadio.h"
 #include "IRtlRadio.h"
 #include "RxPacket.h"
@@ -33,7 +39,7 @@ gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=9
 using namespace std::chrono_literals;
 
 constexpr uint16_t UDP_OUT_PORT = 5600;
-constexpr uint8_t INITIAL_RX_CHANNEL = 36; // Canal 36 (5180 MHz, non-DFS, autorisé partout)
+constexpr uint8_t INITIAL_RX_CHANNEL = 36;
 constexpr size_t NUM_5G_CHANNELS = 25;
 
 // Identifiants partagés avec ultrascan_tx.cpp
@@ -92,23 +98,6 @@ private:
     std::chrono::steady_clock::time_point last_pkt_time_ = std::chrono::steady_clock::now();
 };
 
-// Gestionnaire RAII de la session USB
-struct UsbSession {
-    libusb_context* ctx = nullptr;
-    libusb_device_handle* handle = nullptr;
-    bool claimed = false;
-    bool kernel_detached = false;
-
-    ~UsbSession() {
-        if (handle) {
-            if (claimed) libusb_release_interface(handle, 0);
-            if (kernel_detached) libusb_attach_kernel_driver(handle, 0);
-            libusb_close(handle);
-        }
-        if (ctx) libusb_exit(ctx);
-    }
-};
-
 static std::atomic<bool> g_running{true};
 static IRadio* g_radio_ptr = nullptr;
 
@@ -131,21 +120,48 @@ int main() {
     std::signal(SIGTERM, handle_sigint);
     mlockall(MCL_CURRENT | MCL_FUTURE);
 
-    UsbSession usb;
-    if (libusb_init(&usb.ctx) < 0) return 1;
+    auto logger = std::make_shared<Logger>();
+    logger->set_level(Logger::Level::Error);
+
+    devourer::DeviceSession session{logger};
+
+    libusb_context* ctx = nullptr;
+    if (libusb_init(&ctx) < 0) return 1;
+    session.adopt_context(ctx);
 
     // ASUS USB-AC56 (RTL8812AU - Jaguar1)
-    usb.handle = libusb_open_device_with_vid_pid(usb.ctx, 0x0b05, 0x17d2);
-    if (!usb.handle) {
+    libusb_device_handle* dev_handle = libusb_open_device_with_vid_pid(ctx, 0x0b05, 0x17d2);
+    if (!dev_handle) {
         std::cerr << "Adaptateur RX 0b05:17d2 introuvable\n";
         return 1;
     }
 
-    if (libusb_kernel_driver_active(usb.handle, 0) == 1) {
-        if (libusb_detach_kernel_driver(usb.handle, 0) == 0) usb.kernel_detached = true;
+    // Reset matériel USB + réouverture propre
+    std::shared_ptr<devourer::UsbDeviceLock> usb_lock;
+    int rc = devourer::claim_interface_reset_reopen(ctx, dev_handle, logger, true, usb_lock);
+    if (rc != 0) {
+        std::cerr << "Echec claim_interface_reset_reopen (" << rc << ")\n";
+        session.adopt_handle(dev_handle);
+        return 1;
     }
-    if (libusb_claim_interface(usb.handle, 0) < 0) return 1;
-    usb.claimed = true;
+    session.adopt_handle(dev_handle);
+    session.adopt_lock(usb_lock);
+
+    WiFiDriver wifi_driver(logger);
+    devourer::DeviceConfig cfg;
+    auto owned_device = wifi_driver.CreateRadio(dev_handle, ctx, usb_lock, cfg);
+    if (!owned_device) {
+        std::cerr << "Aucun pilote compatible pour cet adaptateur\n";
+        return 1;
+    }
+
+    session.adopt_device(std::move(owned_device));
+    IRadio* const dev = session.device();
+
+    auto caps = dev->GetAdapterCaps();
+    if (caps.supported) {
+        std::cout << "Puce RX detectee : " << caps.chip_name << "\n";
+    }
 
     // Socket UDP local vers GStreamer
     int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -154,26 +170,12 @@ int main() {
     dest_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     dest_addr.sin_port = htons(UDP_OUT_PORT);
 
-    auto logger = std::make_shared<Logger>();
-    logger->set_level(Logger::Level::Silent);
-    logger->events().disable();
-
-    WiFiDriver driver(logger);
-    devourer::DeviceConfig cfg;
-
-    auto dev = driver.CreateRadio(usb.handle, usb.ctx, nullptr, cfg);
-    if (!dev) return 1;
-
-    auto caps = dev->GetAdapterCaps();
-    if (caps.supported) {
-        std::cout << "Puce RX detectee : " << caps.chip_name << "\n";
-    }
-
     PacketDeduplicator dedup;
     std::atomic<uint8_t> current_channel{INITIAL_RX_CHANNEL};
     std::atomic<uint64_t> rx_raw_total{0};
     std::atomic<uint64_t> rx_unique{0};
     std::atomic<uint64_t> rx_dups{0};
+    std::atomic<uint64_t> rx_hb{0};
     std::atomic<int64_t> last_valid_rx_ms{0};
 
     // État atomique pour demander un saut de fréquence sans bloquer le thread libusb
@@ -190,6 +192,9 @@ int main() {
 
     // Callback RX haute performance (zéro appel USB, zéro verrou bloquant)
     Action_ParsedRadioPacket packet_cb = [&](const Packet& pkt) {
+        // Ignorer les paquets internes C2H du firmware
+        if (pkt.RxAtrib.pkt_rpt_type == RX_PACKET_TYPE::C2H_PACKET) return;
+
         rx_raw_total.fetch_add(1, std::memory_order_relaxed);
 
         size_t len = pkt.Data.size();
@@ -203,7 +208,7 @@ int main() {
 
         const auto* dot11 = reinterpret_cast<const Ieee80211Header*>(pkt.Data.data());
 
-        // 1. Filtrer uniquement nos trames Data (type=Data 0x08 sur l'octet bas) provenant de notre TX
+        // 1. Filtrer uniquement nos trames Data (type Data = 0x08) provenant de notre TX
         if ((dot11->frame_control & 0x000C) != 0x0008) return;
         if (std::memcmp(dot11->addr2, EXPECTED_SRC_MAC.data(), 6) != 0) return;
 
@@ -225,31 +230,46 @@ int main() {
             return;
         }
 
-        // 3. Mise à jour du watchdog de réception vidéo
+        // 3. Mise à jour du watchdog de réception
         last_valid_rx_ms.store(now_ms(), std::memory_order_relaxed);
 
-        // 4. Déduplication en O(1) grâce au seq_ctrl unifié (original vs copie FEC +8ms)
+        // 4. Balise de présence Heartbeat ("KALV") : maintient le verrouillage sans passer en UDP
+        if (payload_len == 4 && *reinterpret_cast<const uint32_t*>(payload) == 0x4B414C56) {
+            rx_hb.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        // 5. Déduplication en O(1) grâce au seq_ctrl unifié (original vs copie FEC +8ms)
         uint16_t seq_num = (dot11->seq_ctrl >> 4) & 0x0FFF;
         if (dedup.is_duplicate(seq_num)) {
             rx_dups.fetch_add(1, std::memory_order_relaxed);
             return;
         }
 
-        // 5. Envoi immédiat du paquet RTP vers GStreamer
+        // 6. Envoi immédiat du paquet RTP vers GStreamer
         sendto(udp_fd, payload, payload_len, 0,
                reinterpret_cast<const sockaddr*>(&dest_addr), sizeof(dest_addr));
         rx_unique.fetch_add(1, std::memory_order_relaxed);
     };
-    // Thread de contrôle : sauts synchronisés, balayage posé (300 ms/canal) et logs
+    std::atomic<bool> rx_ready{false};
+
+    // Thread de contrôle : attend la fin du bring-up, puis gère les sauts synchronisés et le balayage
     std::thread control_thread([&]() {
         set_realtime_priority(50);
+
+        // Attendre que Init() ait terminé le téléchargement du firmware et démarré la réception
+        while (g_running.load(std::memory_order_relaxed) && !rx_ready.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(50ms);
+        }
+        last_valid_rx_ms.store(now_ms(), std::memory_order_relaxed);
+
         size_t hunt_idx = 0;
         auto last_stats_time = std::chrono::steady_clock::now();
         auto last_hunt_step = std::chrono::steady_clock::now();
 
         while (g_running.load(std::memory_order_relaxed)) {
             std::unique_lock<std::mutex> lk(ctrl_mtx);
-            ctrl_cv.wait_for(lk, 50ms, [&]() {
+            ctrl_cv.wait_for(lk, 25ms, [&]() {
                 return pending_target_ch.load(std::memory_order_relaxed) != 0 ||
                        !g_running.load(std::memory_order_relaxed);
             });
@@ -257,7 +277,7 @@ int main() {
 
             if (!g_running.load(std::memory_order_relaxed)) break;
 
-            // A. Exécution d'un changement de canal ordonné par le TX
+            // A. Exécution d'un changement de canal ordonné par le TX (via FastRetune)
             uint8_t target_ch = pending_target_ch.load(std::memory_order_relaxed);
             if (target_ch != 0) {
                 uint16_t delay = pending_delay_ms.load(std::memory_order_relaxed);
@@ -266,13 +286,9 @@ int main() {
                 }
 
                 try {
-                    dev->SetMonitorChannel(SelectedChannel{
-                        .Channel = target_ch,
-                        .ChannelOffset = 0,
-                        .ChannelWidth = CHANNEL_WIDTH_20
-                    });
+                    dev->FastRetune(target_ch, true);
                 } catch (const std::exception& e) {
-                    std::cerr << "[WARN SetMonitorChannel] " << e.what() << "\n";
+                    std::cerr << "[WARN FastRetune] " << e.what() << "\n";
                 }
 
                 current_channel.store(target_ch, std::memory_order_relaxed);
@@ -285,22 +301,19 @@ int main() {
                 continue;
             }
 
-            // B. Mode recherche posé : déclenché après 2.5s de silence, 300ms d'écoute par canal
+            // B. Mode recherche rapide : 130 ms d'écoute par canal dès 400 ms de silence
             auto now = std::chrono::steady_clock::now();
             int64_t silence_ms = now_ms() - last_valid_rx_ms.load(std::memory_order_relaxed);
-            if (silence_ms > 2500 && (now - last_hunt_step) >= 300ms) {
+
+            if (silence_ms > 400 && (now - last_hunt_step) >= 130ms) {
                 last_hunt_step = now;
                 uint8_t scan_ch = CHANNELS_5G[hunt_idx];
                 hunt_idx = (hunt_idx + 1) % NUM_5G_CHANNELS;
 
                 try {
-                    dev->SetMonitorChannel(SelectedChannel{
-                        .Channel = scan_ch,
-                        .ChannelOffset = 0,
-                        .ChannelWidth = CHANNEL_WIDTH_20
-                    });
+                    dev->FastRetune(scan_ch, true);
                 } catch (const std::exception& e) {
-                    std::cerr << "[WARN Hunt SetMonitorChannel] " << e.what() << "\n";
+                    std::cerr << "[WARN Hunt FastRetune] " << e.what() << "\n";
                 }
 
                 current_channel.store(scan_ch, std::memory_order_relaxed);
@@ -309,33 +322,50 @@ int main() {
                           << static_cast<int>(scan_ch) << "...\n";
             }
 
-            // C. Affichage des statistiques toutes les 1000 ms (avec compteur brut radio)
+            // C. Affichage des statistiques toutes les 1000 ms
             if (now - last_stats_time >= 1000ms) {
                 last_stats_time = now;
                 uint64_t raw = rx_raw_total.exchange(0);
                 uint64_t u = rx_unique.exchange(0);
                 uint64_t d = rx_dups.exchange(0);
+                uint64_t hb = rx_hb.exchange(0);
                 std::cout << "[RX CH" << static_cast<int>(current_channel.load(std::memory_order_relaxed))
-                          << "] Brut Wi-Fi: " << raw << " pkt/s"
-                          << " | Utiles: " << u << " pkt/s"
-                          << " | Doublons FEC rejetes: " << d << " pkt/s\n";
+                          << "] Utiles: " << u << " pkt/s"
+                          << " | FEC rejetes: " << d << " pkt/s"
+                          << " | Balises: " << hb << "/s"
+                          << " (Brut: " << raw << ")\n";
             }
         }
     });
 
     std::cout << "RX Jaguar1 actif sur CH" << static_cast<int>(INITIAL_RX_CHANNEL)
-              << " -> UDP :" << UDP_OUT_PORT << " (Auto-switch + Hunter 300ms actifs)...\n";
+              << " -> UDP :" << UDP_OUT_PORT << "...\n";
 
     SelectedChannel ch_cfg{
         .Channel = INITIAL_RX_CHANNEL,
         .ChannelOffset = 0,
-        .ChannelWidth = CHANNEL_WIDTH_20
+        .ChannelWidth = CHANNEL_WIDTH_20,
+        .Band = 0
     };
 
-    // Init() ouvre explicitement le chemin matériel RX sur Jaguar1 (RTL8812A)
-    g_radio_ptr = dev.get();
+    // Enveloppe du callback pour signaler la fin réelle du bring-up matériel
+    Action_ParsedRadioPacket wrapped_cb = [&](const Packet& pkt) {
+        if (!rx_ready.load(std::memory_order_relaxed)) {
+            rx_ready.store(true, std::memory_order_release);
+        }
+        packet_cb(pkt);
+    };
+
+    // Secours : débloquer le contrôleur au bout de 1.8s même sur un canal totalement silencieux
+    std::thread ready_watchdog([&]() {
+        std::this_thread::sleep_for(1800ms);
+        rx_ready.store(true, std::memory_order_release);
+    });
+    ready_watchdog.detach();
+
+    g_radio_ptr = dev;
     try {
-        dev->Init(packet_cb, ch_cfg);
+        dev->Init(wrapped_cb, ch_cfg);
     } catch (const std::exception& e) {
         std::cerr << "\n[ERREUR JAGUAR1 RX] " << e.what() << "\n";
     }
@@ -349,8 +379,8 @@ int main() {
     try {
         dev->Stop();
     } catch (...) {}
-    dev.reset();
     close(udp_fd);
+    session.close();
     return 0;
 }
 
