@@ -229,8 +229,7 @@ int main() {
                reinterpret_cast<const sockaddr*>(&dest_addr), sizeof(dest_addr));
         rx_unique.fetch_add(1, std::memory_order_relaxed);
     };
-
-    // Thread de contrôle : gère les sauts synchronisés, le balayage de secours et les logs
+    // Thread de contrôle rapide : sauts synchronisés, balayage de secours (<250 ms) et logs
     std::thread control_thread([&]() {
         set_realtime_priority(50);
         size_t hunt_idx = 0;
@@ -238,7 +237,7 @@ int main() {
 
         while (g_running.load(std::memory_order_relaxed)) {
             std::unique_lock<std::mutex> lk(ctrl_mtx);
-            ctrl_cv.wait_for(lk, 100ms, [&]() {
+            ctrl_cv.wait_for(lk, 25ms, [&]() {
                 return pending_target_ch.load(std::memory_order_relaxed) != 0 ||
                        !g_running.load(std::memory_order_relaxed);
             });
@@ -265,9 +264,9 @@ int main() {
                 continue;
             }
 
-            // B. Mode recherche automatique (Channel Hunter) si perte de signal > 1.5s
+            // B. Mode recherche rapide (Channel Hunter) si perte de signal > 250 ms
             int64_t silence_ms = now_ms() - last_valid_rx_ms.load(std::memory_order_relaxed);
-            if (silence_ms > 1500) {
+            if (silence_ms > 250) {
                 uint8_t scan_ch = CHANNELS_5G[hunt_idx];
                 hunt_idx = (hunt_idx + 1) % NUM_5G_CHANNELS;
 
@@ -291,7 +290,7 @@ int main() {
     });
 
     std::cout << "RX actif sur CH" << static_cast<int>(INITIAL_RX_CHANNEL)
-              << " -> UDP :" << UDP_OUT_PORT << " (Auto-switch + Channel Hunter actifs)...\n";
+              << " -> UDP :" << UDP_OUT_PORT << " (Auto-switch + Fast Hunter 250ms actifs)...\n";
 
     SelectedChannel ch_cfg{
         .Channel = INITIAL_RX_CHANNEL,

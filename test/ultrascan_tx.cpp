@@ -74,7 +74,6 @@ struct ChannelSwitchPayload {
     uint16_t switch_delay_ms;
 };
 #pragma pack(pop)
-
 struct ScanResult {
     int channel;
     float score;
@@ -129,6 +128,7 @@ inline void precise_wait_us(int64_t us) {
 constexpr int channel_to_freq_mhz(int ch) {
     return 5000 + ch * 5;
 }
+
 int main() {
     std::signal(SIGINT, handle_sigint);
     std::signal(SIGTERM, handle_sigint);
@@ -195,7 +195,6 @@ int main() {
         std::cerr << "Erreur bind UDP port " << UDP_VIDEO_PORT << "\n";
         return 1;
     }
-
     std::mutex radio_mtx;
     std::atomic<uint64_t> tx_packets{0};
     std::atomic<uint64_t> tx_bytes{0};
@@ -282,6 +281,7 @@ int main() {
             }
         }
     });
+
     set_realtime_priority(50);
 
     constexpr std::array<int, NUM_5G_CHANNELS> channels = {
@@ -342,19 +342,24 @@ int main() {
         precise_wait_us(PLL_RETURN_SETTLE_US);
         active_channel.store(new_ch, std::memory_order_relaxed);
     };
-
-    std::cout << "TX UDP :" << UDP_VIDEO_PORT << " + Scan TDM + Migration Auto actifs (Ctrl+C pour arreter)...\n";
+    std::cout << "TX UDP :" << UDP_VIDEO_PORT << " + Detection Jam Rapide (<150ms) actifs (Ctrl+C pour arreter)...\n";
 
     size_t probe_idx = 0;
     uint64_t step = 0;
-    uint64_t cooldown_cycles = 0;
+    int jam_streak = 0;
+    auto last_switch_time = std::chrono::steady_clock::now() - 5s;
+    auto last_log_time = std::chrono::steady_clock::now();
 
     while (g_running.load(std::memory_order_relaxed)) {
-        std::this_thread::sleep_for(150ms);
+        // Cadence rapide : 50 ms (occupation radio ~5.8%, largement couverte par le FEC +8ms)
+        std::this_thread::sleep_for(50ms);
         if (!g_running.load(std::memory_order_relaxed)) break;
 
-        int probe_ch = channels[probe_idx];
         uint8_t cur_ch = active_channel.load(std::memory_order_relaxed);
+
+        // Alternance : étape paire = sonde du canal actif (100ms), étape impaire = exploration spectrale
+        bool probing_active = (step % 2 == 0);
+        int probe_ch = probing_active ? cur_ch : channels[probe_idx];
 
         decltype(rtl->GetRxEnergy(true)) e{};
         {
@@ -373,20 +378,31 @@ int main() {
         }
 
         float score = ((e.cca_ofdm + e.cca_cck) * 2.0f) + ((e.fa_ofdm + e.fa_cck) * 1.0f);
-        state[probe_idx].score = score;
-        ema_scores[probe_idx] = (step < NUM_5G_CHANNELS)
-            ? score
-            : (0.70f * ema_scores[probe_idx] + 0.30f * score);
 
-        probe_idx = (probe_idx + 1) % NUM_5G_CHANNELS;
+        // Mise à jour de l'index correspondant dans le tableau des 25 canaux
+        size_t ch_slot = probing_active
+            ? static_cast<size_t>(std::distance(channels.begin(), std::find(channels.begin(), channels.end(), cur_ch)))
+            : probe_idx;
+
+        if (ch_slot < NUM_5G_CHANNELS) {
+            state[ch_slot].score = score;
+            ema_scores[ch_slot] = (step < NUM_5G_CHANNELS * 2)
+                ? score
+                : (0.65f * ema_scores[ch_slot] + 0.35f * score);
+        }
+
+        if (!probing_active) {
+            probe_idx = (probe_idx + 1) % NUM_5G_CHANNELS;
+        }
         step++;
 
-        if (probe_idx == 0) {
+        // Évaluation immédiate des coûts spectraux à chaque mesure sur le canal actif (toutes les 100 ms)
+        if (probing_active) {
             std::array<ScanResult, NUM_5G_CHANNELS> results = state;
             float current_ch_cost = 0.0f;
 
             for (size_t i = 0; i < NUM_5G_CHANNELS; ++i) {
-                float self_e = 0.6f * results[i].score + 0.4f * ema_scores[i];
+                float self_e = 0.7f * results[i].score + 0.3f * ema_scores[i];
                 float pen = 0.0f;
                 for (size_t j = 0; j < NUM_5G_CHANNELS; ++j) {
                     pen += std::max(state[j].score, ema_scores[j]) * penalty_matrix[i][j];
@@ -400,34 +416,47 @@ int main() {
             std::partial_sort(results.begin(), results.begin() + 3, results.end(),
                 [](const auto& a, const auto& b) { return a.total_cost < b.total_cost; });
 
-            uint64_t pkts = tx_packets.exchange(0);
-            uint64_t kbps = (tx_bytes.exchange(0) * 8) / 3750;
-            uint64_t errs = tx_errors.exchange(0);
-
-            std::cout << "[TX CH" << static_cast<int>(cur_ch)
-                      << " (c=" << static_cast<int>(std::round(current_ch_cost)) << ")"
-                      << " | " << static_cast<int>(std::round(pkts / 3.75)) << " pkt/s"
-                      << " | " << kbps << " kbps"
-                      << (errs > 0 ? " | ERR:" + std::to_string(errs) : "")
-                      << "] Top 3 : ";
-            for (size_t i = 0; i < 3; ++i) {
-                std::cout << "CH" << results[i].channel
-                          << "(c=" << static_cast<int>(std::round(results[i].total_cost)) << ") ";
-            }
-            std::cout << "\n";
-
-            // Décision de changement de canal (Hystérésis : meilleur canal >= 35% moins coûteux)
-            if (cooldown_cycles > 0) {
-                cooldown_cycles--;
+            // Compteur de brouillage consécutif (2 détections à 100 ms d'intervalle = réaction en 100-150 ms)
+            if (current_ch_cost > 35.0f && results[0].total_cost < (current_ch_cost * 0.65f)) {
+                jam_streak++;
             } else {
+                jam_streak = 0;
+            }
+
+            auto now = std::chrono::steady_clock::now();
+            bool cooldown_ok = (now - last_switch_time) >= 500ms;
+
+            if (jam_streak >= 2 && cooldown_ok) {
                 uint8_t best_ch = static_cast<uint8_t>(results[0].channel);
-                float best_cost = results[0].total_cost;
-                if (best_ch != cur_ch && current_ch_cost > 15.0f && best_cost < (current_ch_cost * 0.65f)) {
-                    std::cout << ">>> [AUTO-SWITCH] Perturbation sur CH" << static_cast<int>(cur_ch)
-                              << " -> Migration synchronisee vers CH" << static_cast<int>(best_ch) << " <<<\n";
+                if (best_ch != cur_ch) {
+                    std::cout << ">>> [FAST-SWITCH 100ms] Jam sur CH" << static_cast<int>(cur_ch)
+                              << " (c=" << static_cast<int>(std::round(current_ch_cost)) << ")"
+                              << " -> Saut vers CH" << static_cast<int>(best_ch)
+                              << " (c=" << static_cast<int>(std::round(results[0].total_cost)) << ") <<<\n";
                     trigger_channel_switch(best_ch);
-                    cooldown_cycles = 2; // Pause de 2 cycles (~7.5s) avant tout nouveau changement
+                    last_switch_time = std::chrono::steady_clock::now();
+                    jam_streak = 0;
                 }
+            }
+
+            // Affichage télémétrie toutes les 1000 ms
+            if (now - last_log_time >= 1000ms) {
+                last_log_time = now;
+                uint64_t pkts = tx_packets.exchange(0);
+                uint64_t kbps = (tx_bytes.exchange(0) * 8) / 1000;
+                uint64_t errs = tx_errors.exchange(0);
+
+                std::cout << "[TX CH" << static_cast<int>(cur_ch)
+                          << " (c=" << static_cast<int>(std::round(current_ch_cost)) << ")"
+                          << " | " << pkts << " pkt/s"
+                          << " | " << kbps << " kbps"
+                          << (errs > 0 ? " | ERR:" + std::to_string(errs) : "")
+                          << "] Top 3 : ";
+                for (size_t i = 0; i < 3; ++i) {
+                    std::cout << "CH" << results[i].channel
+                              << "(c=" << static_cast<int>(std::round(results[i].total_cost)) << ") ";
+                }
+                std::cout << "\n";
             }
         }
     }
