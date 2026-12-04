@@ -104,19 +104,16 @@ int main() {
 
         std::thread hb([&]() {
             uint32_t seq = 0;
-            for (auto t = std::chrono::steady_clock::now() + 250ms; g_running; t += 250ms) {
+            for (auto t = std::chrono::steady_clock::now() + 100ms; g_running; t += 100ms) {
                 std::this_thread::sleep_until(t);
                 uint8_t c = act_ch.load();
                 if (!g_running || c == 0) continue;
+                auto pkt = make_hb(++seq, c, act_sc.load());
                 std::lock_guard<std::mutex> lk(mu);
                 try {
                     radio->FastRetune(c, true);
                     std::this_thread::sleep_for(1200us);
-                    for (int b = 0; b < 3; ++b) {
-                        auto pkt = make_hb(++seq, c, act_sc.load());
-                        if (radio->send_packet(pkt.data(), pkt.size())) ++hb_tx;
-                        if (b < 2) std::this_thread::sleep_for(8ms);
-                    }
+                    if (radio->send_packet(pkt.data(), pkt.size())) ++hb_tx;
                 } catch (const std::ios_base::failure&) {}
             }
         });
