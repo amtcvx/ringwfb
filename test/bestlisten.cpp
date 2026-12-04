@@ -144,7 +144,7 @@ int main() {
                 std::cerr << "\r[SCAN] Ch:" << std::setw(3) << int(ch)
                           << " (Trames RX:" << rx_total.load() << ")   " << std::flush;
                 try { radio->FastRetune(ch, true); } catch (...) {}
-                for (int i = 0; i < 32 && g_running.load(std::memory_order_relaxed); ++i) {
+                for (int i = 0; i < 14 && g_running.load(std::memory_order_relaxed); ++i) {
                     if (locked_ch.load(std::memory_order_relaxed) != 0) break;
                     std::this_thread::sleep_for(10ms);
                 }
