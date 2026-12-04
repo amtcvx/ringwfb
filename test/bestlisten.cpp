@@ -12,6 +12,7 @@ g++ -std=c++20 -O2 bestlisten.cpp -I../devourer/src ../devourer/build/libdevoure
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <pthread.h>
 #include <thread>
 #include <vector>
 #include <libusb.h>
@@ -85,6 +86,12 @@ int main() {
         };
 
         std::thread rx_th([&]() {
+            sigset_t set;
+            sigemptyset(&set);
+            sigaddset(&set, SIGINT);
+            sigaddset(&set, SIGTERM);
+            pthread_sigmask(SIG_BLOCK, &set, nullptr);
+
             radio->StartRxLoop([&](const Packet& pkt) {
                 if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX || pkt.RxAtrib.crc_err) return;
                 HbPayload hb{};
@@ -104,14 +111,14 @@ int main() {
 
         uint8_t tuned_ch = 0;
         size_t scan_idx = 0;
-        std::cerr << "Demarrage de bestlisten (recherche du signal OIPC)...\n";
+        std::cerr << "Demarrage de bestlisten 4Hz (Ctrl+C pour quitter)...\n";
 
-        while (g_running) {
+        while (g_running.load(std::memory_order_relaxed)) {
             uint8_t target = locked_ch.load(std::memory_order_relaxed);
             int64_t age = now_ms() - last_rx_ms.load(std::memory_order_relaxed);
 
-            if (target != 0 && age > 3500) {
-                std::cerr << "[PERTE] Aucun heartbeat depuis 3.5s -> recherche...\n";
+            if (target != 0 && age > 1000) {
+                std::cerr << "[PERTE] Aucun heartbeat depuis 1.0s -> recherche rapide...\n";
                 locked_ch.store(0, std::memory_order_relaxed);
                 target = 0;
             }
@@ -122,21 +129,23 @@ int main() {
                     try { radio->SetMonitorChannel({tuned_ch, 0, CHANNEL_WIDTH_20}); } catch (...) {}
                     std::cerr << "[VERROUILLE] Canal " << int(tuned_ch) << " (20 MHz)\n";
                 }
-                std::cerr << "  -> RX HB #" << last_seq.load()
-                          << " | Ch:" << int(tuned_ch)
-                          << " | RSSI:" << last_rssi.load()
-                          << " | Score TX:" << (last_sc10.load() / 10.0)
+                std::cerr << "  -> RX HB #" << last_seq.load() << " | Ch:" << int(tuned_ch)
+                          << " | RSSI:" << last_rssi.load() << " | Score TX:" << (last_sc10.load() / 10.0)
                           << " | Age:" << age << "ms\n";
-                std::this_thread::sleep_for(1s);
+                for (int i = 0; i < 10 && g_running.load(std::memory_order_relaxed); ++i)
+                    std::this_thread::sleep_for(50ms);
             } else {
-                uint8_t ch = chans[scan_idx % chans.size()];
-                scan_idx++;
+                uint8_t ch = chans[scan_idx++ % chans.size()];
                 try { radio->FastRetune(ch, true); } catch (...) {}
-                std::this_thread::sleep_for(100ms);
+                for (int i = 0; i < 28 && g_running.load(std::memory_order_relaxed); ++i) {
+                    if (locked_ch.load(std::memory_order_relaxed) != 0) break;
+                    std::this_thread::sleep_for(10ms);
+                }
             }
         }
-
+        std::cerr << "\nArret de bestlisten...\n";
         radio->StopRxLoop();
+        libusb_interrupt_event_handler(ctx); // Debloque StartRxLoop instantanement
         if (rx_th.joinable()) rx_th.join();
         radio->Stop();
     }
@@ -145,4 +154,3 @@ int main() {
     libusb_exit(ctx);
     return 0;
 }
-

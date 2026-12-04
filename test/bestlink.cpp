@@ -104,7 +104,7 @@ int main() {
 
         std::thread hb([&]() {
             uint32_t seq = 0;
-            for (auto t = std::chrono::steady_clock::now() + 1s; g_running; t += 1s) {
+            for (auto t = std::chrono::steady_clock::now() + 250ms; g_running; t += 250ms) {
                 std::this_thread::sleep_until(t);
                 uint8_t c = act_ch.load();
                 if (!g_running || c == 0) continue;
