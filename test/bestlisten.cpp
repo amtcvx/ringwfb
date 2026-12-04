@@ -122,7 +122,7 @@ int main() {
             uint8_t target = locked_ch.load(std::memory_order_relaxed);
             int64_t age = now_ms() - last_rx_ms.load(std::memory_order_relaxed);
 
-            if (target != 0 && age > 1200) {
+            if (target != 0 && age > 2000) {
                 std::cerr << "\n[PERTE] Signal perdu -> recherche...\n";
                 locked_ch.store(0, std::memory_order_relaxed);
                 target = 0;
