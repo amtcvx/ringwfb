@@ -72,13 +72,15 @@ int main() {
         auto radio = drv.CreateRadio(h, ctx, lock);
         if (!radio) return 1;
 
-        radio->InitWrite({1, 0, CHANNEL_WIDTH_20});
+        // Demarre directement en 5 GHz (canal 36) pour eviter une bascule de bande au 1er saut
+        radio->InitWrite({36, 0, CHANNEL_WIDTH_20});
 
         std::atomic<uint8_t> locked_ch{0};
         std::atomic<uint32_t> last_seq{0};
         std::atomic<uint16_t> last_sc10{0};
         std::atomic<int> last_rssi{0};
         std::atomic<int64_t> last_rx_ms{0};
+        std::atomic<uint64_t> rx_total{0};
 
         auto now_ms = []() {
             return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -93,7 +95,10 @@ int main() {
             pthread_sigmask(SIG_BLOCK, &set, nullptr);
 
             radio->StartRxLoop([&](const Packet& pkt) {
-                if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX || pkt.RxAtrib.crc_err) return;
+                if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX) return;
+                rx_total.fetch_add(1, std::memory_order_relaxed);
+                if (pkt.RxAtrib.crc_err) return;
+
                 HbPayload hb{};
                 if (extract_hb(pkt.Data, hb)) {
                     locked_ch.store(hb.best_ch, std::memory_order_relaxed);
@@ -106,8 +111,8 @@ int main() {
         });
 
         const std::vector<uint8_t> chans = {
-            1,2,3,4,5,6,7,8,9,10,11,12,13, 36,40,44,48,52,56,60,64,
-            100,104,108,112,116,120,124,128,132,136,140,144,149,153,157,161,165};
+            36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,144,149,153,157,161,165,
+            1,2,3,4,5,6,7,8,9,10,11,12,13};
 
         uint8_t tuned_ch = 0;
         size_t scan_idx = 0;
@@ -117,8 +122,8 @@ int main() {
             uint8_t target = locked_ch.load(std::memory_order_relaxed);
             int64_t age = now_ms() - last_rx_ms.load(std::memory_order_relaxed);
 
-            if (target != 0 && age > 1000) {
-                std::cerr << "[PERTE] Aucun heartbeat depuis 1.0s -> recherche rapide...\n";
+            if (target != 0 && age > 1200) {
+                std::cerr << "\n[PERTE] Signal perdu -> recherche...\n";
                 locked_ch.store(0, std::memory_order_relaxed);
                 target = 0;
             }
@@ -127,7 +132,7 @@ int main() {
                 if (tuned_ch != target) {
                     tuned_ch = target;
                     try { radio->SetMonitorChannel({tuned_ch, 0, CHANNEL_WIDTH_20}); } catch (...) {}
-                    std::cerr << "[VERROUILLE] Canal " << int(tuned_ch) << " (20 MHz)\n";
+                    std::cerr << "\n[VERROUILLE] Canal " << int(tuned_ch) << " (20 MHz)\n";
                 }
                 std::cerr << "  -> RX HB #" << last_seq.load() << " | Ch:" << int(tuned_ch)
                           << " | RSSI:" << last_rssi.load() << " | Score TX:" << (last_sc10.load() / 10.0)
@@ -136,16 +141,19 @@ int main() {
                     std::this_thread::sleep_for(50ms);
             } else {
                 uint8_t ch = chans[scan_idx++ % chans.size()];
+                std::cerr << "\r[SCAN] Ch:" << std::setw(3) << int(ch)
+                          << " (Trames RX:" << rx_total.load() << ")   " << std::flush;
                 try { radio->FastRetune(ch, true); } catch (...) {}
-                for (int i = 0; i < 28 && g_running.load(std::memory_order_relaxed); ++i) {
+                for (int i = 0; i < 32 && g_running.load(std::memory_order_relaxed); ++i) {
                     if (locked_ch.load(std::memory_order_relaxed) != 0) break;
                     std::this_thread::sleep_for(10ms);
                 }
             }
         }
+
         std::cerr << "\nArret de bestlisten...\n";
         radio->StopRxLoop();
-        libusb_interrupt_event_handler(ctx); // Debloque StartRxLoop instantanement
+        libusb_interrupt_event_handler(ctx);
         if (rx_th.joinable()) rx_th.join();
         radio->Stop();
     }
@@ -154,3 +162,4 @@ int main() {
     libusb_exit(ctx);
     return 0;
 }
+
