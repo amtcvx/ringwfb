@@ -132,7 +132,7 @@ int main() {
                 uint8_t ch = chans[scan_idx % chans.size()];
                 scan_idx++;
                 try { radio->FastRetune(ch, true); } catch (...) {}
-                std::this_thread::sleep_for(1100ms);
+                std::this_thread::sleep_for(100ms);
             }
         }
 
