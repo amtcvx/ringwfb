@@ -53,24 +53,25 @@ constexpr std::array<std::pair<uint16_t, uint16_t>, 6> RTL8812AU_DEVICES = {{
     {0x2604, 0x0012}  // Tenda U12
 }};
 
-// Découpage TDD optimisé pour slots de 50 ms (20 sauts/sec)
+// Découpage TDD équilibré pour slots de 50 ms (20 sauts/sec)
 constexpr uint64_t SLOT_DURATION_US       = 50000;  // 50 ms par slot
-constexpr uint64_t RETUNE_GUARD_US        = 7500;   // 7,5 ms de stabilisation PLL RTL8812AU
+constexpr uint64_t RETUNE_GUARD_US        = 6000;   // 6,0 ms de stabilisation PLL
 constexpr uint64_t SAME_CH_GUARD_US       = 1500;   // 1,5 ms si même canal
-constexpr uint32_t DOWNLINK_END_US        = 42000;  // Fin fenêtre vidéo à 42,0 ms
-constexpr uint32_t EOS_START_US           = 42500;  // Fenêtre Double EOS : 42,5 -> 44,2 ms
-constexpr uint32_t EOS_END_US             = 44200;
-constexpr uint32_t UPLINK_START_US        = 44800;  // Fenêtre Uplink : 44,8 -> 47,8 ms
-constexpr uint32_t UPLINK_END_US          = 47800;
+constexpr uint32_t DOWNLINK_END_US        = 43500;  // Fin fenêtre vidéo à 43,5 ms
+constexpr uint32_t EOS_START_US           = 44000;  // Fenêtre EOS : 44,0 -> 45,2 ms
+constexpr uint32_t EOS_END_US             = 45200;
+constexpr uint32_t UPLINK_START_US        = 45800;  // Fenêtre Uplink : 45,8 -> 48,5 ms
+constexpr uint32_t UPLINK_END_US          = 48500;
 
 constexpr uint64_t MASTER_ROLLBACK_SLOTS  = 24;
 constexpr uint64_t SLAVE_ROLLBACK_SLOTS   = 12;
 constexpr uint64_t SLAVE_LOST_LOCK_SLOTS  = 20;
-constexpr uint64_t AFH_BAN_DURATION_SLOTS = 160;
+constexpr uint64_t AFH_BAN_DURATION_SLOTS = 160;    // 8 secondes de quarantaine
 
 constexpr uint16_t UDP_VIDEO_PORT         = 5600;
 constexpr size_t   MAX_UDP_PAYLOAD        = 1400;
 constexpr float    MIN_SAFE_SNR_DB        = 11.0f;
+constexpr float    MAX_SAFE_LOSS_PCT      = 12.0f;  // Bannissement si perte > 12 % sur le canal
 
 const std::vector<uint8_t> CHANNELS_2G = {
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13
@@ -140,6 +141,8 @@ struct AtomicChannelStats {
     std::atomic<int32_t>  snr_a_x100{1500};
     std::atomic<int32_t>  snr_b_x100{1500};
     std::atomic<uint32_t> rx_ok{0};
+    std::atomic<uint32_t> rx_video_ok{0};
+    std::atomic<uint32_t> rx_video_lost{0};
     uint32_t slots_used     = 0;
     uint32_t empty_slots    = 0;
     uint64_t ban_until_slot = 0;
@@ -311,7 +314,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (Slot 50ms / 20Hz | CCA OFF + Double EOS + Duplication I-Frame | MCS 3 SGI + STBC)\n";
+    std::cout << "[MASTER] Démarré (Slot 50ms / 20Hz | CCA ON + AFH Loss-Aware + Double EOS | MCS 3 SGI + STBC)\n";
     while (g_running.load()) {
         uint64_t now = now_us();
         uint64_t elapsed = now - t0;
@@ -401,7 +404,7 @@ void run_master(IRadio* radio, uint32_t seed) {
                 precise_sleep_until(now_us() + pacing_us);
             } else {
                 uint32_t bucket = offset_us / 10000;
-                if (bucket != last_beacon_bucket && offset_us < 40000) {
+                if (bucket != last_beacon_bucket && offset_us < 41500) {
                     *hdr = FpvDownlinkFrame{};
                     hdr->seq_ctrl        = (seq_num++ << 4);
                     hdr->band_id         = active_band;
@@ -434,7 +437,7 @@ void run_master(IRadio* radio, uint32_t seed) {
                 hdr->payload_len     = 0;
                 radio->send_packet(tx_buf.data(), sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame));
                 if (rep == 0) {
-                    precise_sleep_until(now_us() + 500);
+                    precise_sleep_until(now_us() + 450);
                 }
             }
             eos_sent_this_slot = true;
@@ -563,7 +566,9 @@ void run_slave(IRadio* radio, uint32_t seed) {
                     } else if (hdr->pkt_seq <= last_video_seq) {
                         return;
                     } else if (hdr->pkt_seq > last_video_seq + 1) {
-                        rx_lost_sec.fetch_add(hdr->pkt_seq - last_video_seq - 1);
+                        uint32_t lost_now = hdr->pkt_seq - last_video_seq - 1;
+                        rx_lost_sec.fetch_add(lost_now);
+                        st.rx_video_lost.fetch_add(lost_now);
                     }
                 }
                 last_video_seq = hdr->pkt_seq;
@@ -574,6 +579,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                        reinterpret_cast<sockaddr*>(&gs_addr), sizeof(gs_addr));
                 rx_bytes_sec.fetch_add(hdr->payload_len);
                 rx_pkts_sec.fetch_add(1);
+                st.rx_video_ok.fetch_add(1);
             }
         });
     });
@@ -621,7 +627,8 @@ void run_slave(IRadio* radio, uint32_t seed) {
 
             if (target_slot != tuned_slot) {
                 if (tuned_slot != UINT64_MAX) {
-                    auto& st = afh_stats[current_ch.load()];
+                    uint8_t prev_ch = current_ch.load();
+                    auto& st = afh_stats[prev_ch];
                     uint32_t ok_cnt = st.rx_ok.exchange(0);
                     st.slots_used++;
 
@@ -633,6 +640,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
 
                     bool dead_channel = (st.empty_slots >= 2);
                     bool weak_channel = false;
+                    bool congested_channel = false;
 
                     if (st.slots_used >= 4) {
                         float sa = st.snr_a_x100.load() / 100.0f;
@@ -641,13 +649,27 @@ void run_slave(IRadio* radio, uint32_t seed) {
                         if (eff_snr < MIN_SAFE_SNR_DB) {
                             weak_channel = true;
                         }
+
+                        // Évaluation du taux de perte de paquets vidéo sur ce canal (box Wi-Fi voisine)
+                        uint32_t v_ok   = st.rx_video_ok.exchange(0);
+                        uint32_t v_lost = st.rx_video_lost.exchange(0);
+                        uint32_t v_tot  = v_ok + v_lost;
+                        if (v_tot >= 10) {
+                            float ch_loss_pct = (100.0f * v_lost) / static_cast<float>(v_tot);
+                            if (ch_loss_pct > MAX_SAFE_LOSS_PCT) {
+                                congested_channel = true;
+                            }
+                        }
+
                         st.slots_used = 0;
                     }
 
-                    if (dead_channel || weak_channel) {
+                    if (dead_channel || weak_channel || congested_channel) {
                         st.ban_until_slot = target_slot + AFH_BAN_DURATION_SLOTS;
                         st.empty_slots = 0;
                         st.slots_used = 0;
+                        st.rx_video_ok.store(0);
+                        st.rx_video_lost.store(0);
                         st.snr_a_x100.store(static_cast<int32_t>((MIN_SAFE_SNR_DB + 2.0f) * 100));
                         st.snr_b_x100.store(static_cast<int32_t>((MIN_SAFE_SNR_DB + 2.0f) * 100));
                     }
@@ -782,6 +804,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
             std::cout << "[HB SLAVE] " << (locked.load() ? "LOCKED" : "SEARCH")
                       << " | " << (active_band == 1 ? "5GHz" : "2.4GHz")
                       << " | CH:" << static_cast<int>(ch)
+                      << " | Mask:0x" << std::hex << active_mask << std::dec
                       << " | SNR:" << static_cast<int>(snr_a) << "/" << static_cast<int>(snr_b) << " dB"
                       << " | RX:" << kbps << " kbps (" << pkts << " ok / " << lost << " lost = "
                       << static_cast<int>(loss_pct * 10) / 10.0f << "%)\n";
@@ -856,7 +879,7 @@ int main(int argc, char* argv[]) {
 
     SelectedChannel cfg{start_ch, 0, CHANNEL_WIDTH_20};
     radio->InitWrite(cfg);
-    radio->SetCcaMode(false); // CCA désactivé pour émission FPV immédiate sans blocage Wi-Fi
+    radio->SetCcaMode(true); // CCA actif pour éviter les collisions avec le Wi-Fi voisin
 
     warmup_all_bands(radio.get(), start_ch);
 
