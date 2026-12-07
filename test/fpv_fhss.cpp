@@ -27,6 +27,32 @@ gst-launch-1.0 videotestsrc is-live=true ! \
   udpsink host=127.0.0.1 port=5600
 
 
+[CÔTÉ DRONE / MASTER]                                      [CÔTÉ SOL / SLAVE]
+GStreamer (x265enc + RTP)                                   GStreamer (rtpjitterbuffer + avdec_h265)
+        │ (UDP :5600)                                               ▲ (UDP :5600)
+        ▼                                                           │
+  ┌───────────┐                                               ┌───────────┐
+  │ run_master│ ──(802.11 Raw + Radiotap MCS 3 SGI + STBC)──► │ run_slave │
+  │  (USB 0)  │ ◄─(Uplink TDD MCS 1 SGI : AFH + Voies RC)──── │  (USB 0)  │
+  └───────────┘                                               └───────────┘
+        │                                                           │
+   RTL8812AU                                                   RTL8812AU
+  (37 canaux)                                                 (37 canaux)
+
+
+Le Slave bascule sur le canal suivant pour rester synchronisé avec le Master, qui change volontairement de fréquence toutes les 100 ms 
+(technique appelée FHSS ou Frequency Hopping Spread Spectrum).
+
+• Résistance aux interférences : Si un canal 5 GHz est perturbé par une box Wi-Fi, un radar ou un autre pilote FPV, la liaison ne passe que 100 ms dessus avant de sauter sur un canal propre.
+• Sécurité et discrétion : Un brouilleur fixe ne peut pas bloquer la vidéo, car le signal se déplace en permanence sur 37 canaux (24 en 5 GHz + 13 en 2,4 GHz).
+• Table commune : Le Master et le Slave calculent exactement la même liste de sauts au démarrage grâce à une graine partagée (seed = 0x12345678).
+
+l'AFH opère en quatre étapes :
+• Mesure du signal (SNR). À chaque paquet reçu, le Slave lit le rapport signal sur bruit (SNR) sur les deux antennes et compte le nombre de trames valides (rx_ok).
+• Détection et bannissement. Tous les 6 passages sur un même canal, le Slave vérifie son état. Si le SNR combiné descend sous 11 dB ou si aucun paquet n'a été reçu, le canal est mis en quarantaine (ban_until_slot) pendant 80 slots (8 secondes).
+• Négociation par masque binaire. Le Slave construit un masque de 32 bits (new_mask, où chaque bit représente un canal autorisé ou interdit) et l'envoie au Master dans la trame montante (Uplink TDD).
+• Bascule synchronisée. Le Master accuse réception du masque (echo_mask), et les deux appareils appliquent exactement la même table corrigée au slot futur convenu (apply_at_slot). Si moins de 3 canaux restent sains en 5 GHz, l'AFH bascule automatiquement toute la liaison sur la bande 2,4 GHz (et inversement).
+
 */
 #include <algorithm>
 #include <arpa/inet.h>
