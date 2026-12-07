@@ -77,8 +77,8 @@ struct FpvRadiotapTx {
     uint32_t it_present  = (1 << 15) | (1 << 19);
     uint16_t tx_flags    = 0x0008; // NOACK
     uint8_t  mcs_known   = 0x07;   // BW | MCS | GI
-    uint8_t  mcs_flags   = 0x04;   // 20MHz | SGI (sans STBC)
-    uint8_t  mcs_index   = 4;      // MCS 4 SGI (Vidéo), MCS 1 SGI (Uplink)
+    uint8_t  mcs_flags   = 0x04;   // 20MHz | SGI
+    uint8_t  mcs_index   = 2;      // MCS 2 SGI (QPSK 3/4 - Standard FPV)
 };
 
 struct FpvDownlinkFrame {
@@ -229,7 +229,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     auto* hdr  = reinterpret_cast<FpvDownlinkFrame*>(tx_buf.data() + sizeof(FpvRadiotapTx));
     uint8_t* payload_ptr = tx_buf.data() + sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame);
     *rtap = FpvRadiotapTx{};
-    rtap->mcs_index = 4; // MCS 4 SGI
+    rtap->mcs_index = 2; // MCS 2 SGI (Standard FPV)
 
     const uint64_t t0 = now_us();
     uint64_t slot_ready_us = t0;
@@ -244,7 +244,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (Slot 100ms | Double TX 802.11 | MCS 4 SGI)\n";
+    std::cout << "[MASTER] Démarré (Slot 100ms | MCS 2 SGI | 24 canaux 5G + 13 canaux 2.4G)\n";
 
     while (g_running.load()) {
         uint64_t now = now_us();
@@ -287,7 +287,7 @@ void run_master(IRadio* radio, uint32_t seed) {
             if (target_ch != current_ch) {
                 radio->FastRetune(target_ch, true);
                 current_ch = target_ch;
-                slot_ready_us = now_us() + 6000; // Garde de 6 ms après retune
+                slot_ready_us = now_us() + 6000;
             } else {
                 slot_ready_us = now_us() + 2000;
             }
@@ -315,15 +315,11 @@ void run_master(IRadio* radio, uint32_t seed) {
                 hdr->payload_len     = static_cast<uint16_t>(n);
 
                 size_t total_len = sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + static_cast<size_t>(n);
-                // Double émission 802.11 (dédupliquée par pkt_seq côté Slave)
-                radio->send_packet(tx_buf.data(), total_len);
-                std::this_thread::sleep_for(std::chrono::microseconds(250));
-                hdr->seq_ctrl = (seq_num++ << 4);
                 radio->send_packet(tx_buf.data(), total_len);
 
                 tx_bytes_sec += static_cast<uint64_t>(n);
                 tx_pkts_sec++;
-                std::this_thread::sleep_for(std::chrono::microseconds(300));
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
             } else {
                 uint32_t bucket = offset_us / 15000;
                 if (bucket != last_beacon_bucket && offset_us < 85000) {
@@ -491,7 +487,6 @@ void run_slave(IRadio* radio, uint32_t seed) {
         uint64_t now = now_us();
 
         if (locked.load()) {
-            // Décalage de -2500 µs pour garantir que le Slave ne quitte jamais le canal avant la fin de rafale Master
             int64_t synced_elapsed = static_cast<int64_t>(now) - master_t0_est.load() - 2500;
             if (synced_elapsed < 0) synced_elapsed = 0;
             uint64_t slot = static_cast<uint64_t>(synced_elapsed) / SLOT_DURATION_US;
