@@ -46,9 +46,9 @@ gst-launch-1.0 videotestsrc is-live=true ! \
 
 constexpr uint16_t TARGET_VID            = 0x0b05;
 constexpr uint16_t TARGET_PID            = 0x17d2;
-constexpr uint64_t SLOT_DURATION_US      = 50000; // 50 ms par slot (20 sauts/sec)
-constexpr uint64_t MASTER_ROLLBACK_SLOTS = 20;
-constexpr uint64_t SLAVE_ROLLBACK_SLOTS  = 10;
+constexpr uint64_t SLOT_DURATION_US      = 100000; // 100 ms par slot (10 sauts/sec)
+constexpr uint64_t MASTER_ROLLBACK_SLOTS = 12;
+constexpr uint64_t SLAVE_ROLLBACK_SLOTS  = 6;
 constexpr uint16_t UDP_VIDEO_PORT        = 5600;
 constexpr size_t   MAX_UDP_PAYLOAD       = 1400;
 constexpr float    MIN_SAFE_SNR_DB       = 11.0f;
@@ -78,7 +78,7 @@ struct FpvRadiotapTx {
     uint16_t tx_flags    = 0x0008; // NOACK
     uint8_t  mcs_known   = 0x07;   // BW | MCS | GI
     uint8_t  mcs_flags   = 0x04;   // 20MHz | SGI (sans STBC)
-    uint8_t  mcs_index   = 3;      // MCS 3 SGI
+    uint8_t  mcs_index   = 4;      // MCS 4 SGI (Vidéo), MCS 1 SGI (Uplink)
 };
 
 struct FpvDownlinkFrame {
@@ -229,7 +229,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     auto* hdr  = reinterpret_cast<FpvDownlinkFrame*>(tx_buf.data() + sizeof(FpvRadiotapTx));
     uint8_t* payload_ptr = tx_buf.data() + sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame);
     *rtap = FpvRadiotapTx{};
-    rtap->mcs_index = 3; // MCS 3 SGI + STBC
+    rtap->mcs_index = 4; // MCS 4 SGI
 
     const uint64_t t0 = now_us();
     uint64_t slot_ready_us = t0;
@@ -244,7 +244,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (Slot 50ms | Garde 5ms->41ms | MCS 3 SGI + STBC)\n";
+    std::cout << "[MASTER] Démarré (Slot 100ms | Double TX 802.11 | MCS 4 SGI)\n";
 
     while (g_running.load()) {
         uint64_t now = now_us();
@@ -287,7 +287,7 @@ void run_master(IRadio* radio, uint32_t seed) {
             if (target_ch != current_ch) {
                 radio->FastRetune(target_ch, true);
                 current_ch = target_ch;
-                slot_ready_us = now_us() + 5000; // Garde de 5 ms après le retune réel
+                slot_ready_us = now_us() + 6000; // Garde de 6 ms après retune
             } else {
                 slot_ready_us = now_us() + 2000;
             }
@@ -297,8 +297,8 @@ void run_master(IRadio* radio, uint32_t seed) {
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
 
-        // Fenêtre Downlink : +5.0 ms après retune -> 41.0 ms (9 ms de garde en fin de slot)
-        if (now >= slot_ready_us && offset_us < 41000) {
+        // Fenêtre Downlink : +6.0 ms après retune -> 88.0 ms
+        if (now >= slot_ready_us && offset_us < 88000) {
             ssize_t n = recv(udp_fd, payload_ptr, MAX_UDP_PAYLOAD, 0);
             if (n > 0) {
                 uint32_t cur_seq = video_pkt_seq++;
@@ -315,20 +315,18 @@ void run_master(IRadio* radio, uint32_t seed) {
                 hdr->payload_len     = static_cast<uint16_t>(n);
 
                 size_t total_len = sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + static_cast<size_t>(n);
+                // Double émission 802.11 (dédupliquée par pkt_seq côté Slave)
+                radio->send_packet(tx_buf.data(), total_len);
+                std::this_thread::sleep_for(std::chrono::microseconds(250));
+                hdr->seq_ctrl = (seq_num++ << 4);
                 radio->send_packet(tx_buf.data(), total_len);
 
-                // Répétition radio des petits en-têtes H.265 (< 400 octets) avec même pkt_seq (dédupliqué côté Slave)
-                if (n < 400) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(200));
-                    hdr->seq_ctrl = (seq_num++ << 4);
-                    radio->send_packet(tx_buf.data(), total_len);
-                }
                 tx_bytes_sec += static_cast<uint64_t>(n);
                 tx_pkts_sec++;
-                std::this_thread::sleep_for(std::chrono::microseconds(800));
+                std::this_thread::sleep_for(std::chrono::microseconds(300));
             } else {
-                uint32_t bucket = offset_us / 9000;
-                if (bucket != last_beacon_bucket && offset_us < 39000) {
+                uint32_t bucket = offset_us / 15000;
+                if (bucket != last_beacon_bucket && offset_us < 85000) {
                     *hdr = FpvDownlinkFrame{};
                     hdr->seq_ctrl        = (seq_num++ << 4);
                     hdr->band_id         = active_band;
@@ -454,7 +452,6 @@ void run_slave(IRadio* radio, uint32_t seed) {
             st.rx_ok.fetch_add(1);
 
             if (hdr->payload_len > 0) {
-                // Déduplication stricte : ignore toute répétition radio déjà envoyée à GStreamer
                 if (has_video_seq && hdr->pkt_seq <= last_video_seq) {
                     return;
                 }
@@ -476,7 +473,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
     auto* up_rtap = reinterpret_cast<FpvRadiotapTx*>(uplink_buf.data());
     auto* up_hdr  = reinterpret_cast<FpvUplinkFrame*>(uplink_buf.data() + sizeof(FpvRadiotapTx));
     *up_rtap = FpvRadiotapTx{};
-    up_rtap->mcs_index = 1; // MCS 1 SGI + STBC pour le lien de contrôle montant
+    up_rtap->mcs_index = 1; // MCS 1 SGI pour le lien de contrôle montant
 
     uint64_t last_slot = UINT64_MAX;
     uint32_t active_mask = 0xFFFFFFFF;
@@ -494,7 +491,8 @@ void run_slave(IRadio* radio, uint32_t seed) {
         uint64_t now = now_us();
 
         if (locked.load()) {
-            int64_t synced_elapsed = static_cast<int64_t>(now) - master_t0_est.load();
+            // Décalage de -2500 µs pour garantir que le Slave ne quitte jamais le canal avant la fin de rafale Master
+            int64_t synced_elapsed = static_cast<int64_t>(now) - master_t0_est.load() - 2500;
             if (synced_elapsed < 0) synced_elapsed = 0;
             uint64_t slot = static_cast<uint64_t>(synced_elapsed) / SLOT_DURATION_US;
             uint32_t offset_us = static_cast<uint32_t>(synced_elapsed % SLOT_DURATION_US);
@@ -503,14 +501,14 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 if (last_slot != UINT64_MAX) {
                     auto& st = afh_stats[current_ch.load()];
                     st.slots_used++;
-                    if (st.slots_used >= 8) {
+                    if (st.slots_used >= 6) {
                         float sa = st.snr_a_x100.load() / 100.0f;
                         float sb = st.snr_b_x100.load() / 100.0f;
                         float eff_snr = 10.0f * std::log10(std::pow(10.0f, sa / 10.0f) + std::pow(10.0f, sb / 10.0f));
                         uint32_t ok_cnt = st.rx_ok.exchange(0);
 
                         if (ok_cnt == 0 || eff_snr < MIN_SAFE_SNR_DB) {
-                            st.ban_until_slot = slot + 120;
+                            st.ban_until_slot = slot + 80;
                             st.snr_a_x100.store(static_cast<int32_t>((MIN_SAFE_SNR_DB + 2.0f) * 100));
                             st.snr_b_x100.store(static_cast<int32_t>((MIN_SAFE_SNR_DB + 2.0f) * 100));
                         }
@@ -558,7 +556,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                     active_hop_table = apply_channel_mask(base_tbl, get_band_channels(active_band), active_mask);
                 }
 
-                if (slot > last_rx_slot.load() + 15) {
+                if (slot > last_rx_slot.load() + 10) {
                     locked.store(false);
                     active_band = 1;
                     active_mask = 0xFFFFFFFF;
@@ -582,7 +580,8 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 uplink_sent_this_slot = false;
             }
 
-	    if ((slot % 4 == 0) && offset_us >= 46500 && offset_us <= 48500 && !uplink_sent_this_slot) {
+            // Fenêtre Uplink TDD : 91.0 ms -> 95.0 ms (1 slot sur 2 = 5 Hz)
+            if ((slot % 2 == 0) && offset_us >= 91000 && offset_us <= 95000 && !uplink_sent_this_slot) {
                 const auto& band_chs = get_band_channels(active_band);
                 uint32_t new_mask = 0;
                 size_t active_cnt = 0;
@@ -602,7 +601,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 if ((new_mask != active_mask || next_band != active_band) && pending_apply_slot == 0) {
                     pending_mask = new_mask;
                     pending_band = next_band;
-                    uint32_t lead = (next_band != active_band) ? 10 : 6;
+                    uint32_t lead = (next_band != active_band) ? 6 : 4;
                     pending_apply_slot = static_cast<uint32_t>(slot + lead);
                 }
 
@@ -616,7 +615,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 uplink_sent_this_slot = true;
             }
         } else {
-            uint64_t dwell_us = (scan_idx == 0) ? (SLOT_DURATION_US * 3) : (SLOT_DURATION_US * 2);
+            uint64_t dwell_us = (scan_idx == 0) ? (SLOT_DURATION_US * 2) : SLOT_DURATION_US;
             if (now - last_scan_us > dwell_us) {
                 scan_idx = (scan_idx + 1) % scan_list.size();
                 uint8_t next_scan = scan_list[scan_idx];
