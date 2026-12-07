@@ -53,7 +53,7 @@ constexpr std::array<std::pair<uint16_t, uint16_t>, 6> RTL8812AU_DEVICES = {{
     {0x2604, 0x0012}  // Tenda U12
 }};
 
-// Découpage TDD équilibré pour slots de 50 ms (20 sauts/sec)
+// Découpage TDD stabilisé pour slots de 50 ms (20 sauts/sec)
 constexpr uint64_t SLOT_DURATION_US       = 50000;  // 50 ms par slot
 constexpr uint64_t RETUNE_GUARD_US        = 6000;   // 6,0 ms de stabilisation PLL
 constexpr uint64_t SAME_CH_GUARD_US       = 1500;   // 1,5 ms si même canal
@@ -63,15 +63,15 @@ constexpr uint32_t EOS_END_US             = 45200;
 constexpr uint32_t UPLINK_START_US        = 45800;  // Fenêtre Uplink : 45,8 -> 48,5 ms
 constexpr uint32_t UPLINK_END_US          = 48500;
 
-constexpr uint64_t MASTER_ROLLBACK_SLOTS  = 24;
-constexpr uint64_t SLAVE_ROLLBACK_SLOTS   = 12;
-constexpr uint64_t SLAVE_LOST_LOCK_SLOTS  = 20;
-constexpr uint64_t AFH_BAN_DURATION_SLOTS = 160;    // 8 secondes de quarantaine
+constexpr uint64_t MASTER_ROLLBACK_SLOTS  = 60;     // 3,0 s sans uplink avant rollback Master
+constexpr uint64_t SLAVE_ROLLBACK_SLOTS   = 30;     // 1,5 s sans downlink avant rollback Slave
+constexpr uint64_t SLAVE_LOST_LOCK_SLOTS  = 35;     // 1,75 s sans paquet -> repasse en SEARCH
+constexpr uint64_t AFH_BAN_DURATION_SLOTS = 200;    // 10 secondes de quarantaine
 
 constexpr uint16_t UDP_VIDEO_PORT         = 5600;
 constexpr size_t   MAX_UDP_PAYLOAD        = 1400;
 constexpr float    MIN_SAFE_SNR_DB        = 11.0f;
-constexpr float    MAX_SAFE_LOSS_PCT      = 12.0f;  // Bannissement si perte > 12 % sur le canal
+constexpr float    MAX_SAFE_LOSS_PCT      = 25.0f;  // Bannissement si perte > 25 % sur 8 passages
 
 const std::vector<uint8_t> CHANNELS_2G = {
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13
@@ -638,11 +638,11 @@ void run_slave(IRadio* radio, uint32_t seed) {
                         st.empty_slots = 0;
                     }
 
-                    bool dead_channel = (st.empty_slots >= 2);
+                    bool dead_channel = (st.empty_slots >= 3);
                     bool weak_channel = false;
                     bool congested_channel = false;
 
-                    if (st.slots_used >= 4) {
+                    if (st.slots_used >= 8) {
                         float sa = st.snr_a_x100.load() / 100.0f;
                         float sb = st.snr_b_x100.load() / 100.0f;
                         float eff_snr = 10.0f * std::log10(std::pow(10.0f, sa / 10.0f) + std::pow(10.0f, sb / 10.0f));
@@ -650,11 +650,10 @@ void run_slave(IRadio* radio, uint32_t seed) {
                             weak_channel = true;
                         }
 
-                        // Évaluation du taux de perte de paquets vidéo sur ce canal (box Wi-Fi voisine)
                         uint32_t v_ok   = st.rx_video_ok.exchange(0);
                         uint32_t v_lost = st.rx_video_lost.exchange(0);
                         uint32_t v_tot  = v_ok + v_lost;
-                        if (v_tot >= 10) {
+                        if (v_tot >= 25) {
                             float ch_loss_pct = (100.0f * v_lost) / static_cast<float>(v_tot);
                             if (ch_loss_pct > MAX_SAFE_LOSS_PCT) {
                                 congested_channel = true;
