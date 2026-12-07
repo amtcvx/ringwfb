@@ -244,7 +244,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (Slot 50ms | Pacing 250us | MCS 3 SGI + STBC)\n";
+    std::cout << "[MASTER] Démarré (Slot 50ms | Garde 5ms->41ms | MCS 3 SGI + STBC)\n";
 
     while (g_running.load()) {
         uint64_t now = now_us();
@@ -287,9 +287,9 @@ void run_master(IRadio* radio, uint32_t seed) {
             if (target_ch != current_ch) {
                 radio->FastRetune(target_ch, true);
                 current_ch = target_ch;
-                slot_ready_us = now_us() + 2500;
+                slot_ready_us = now_us() + 5000; // Garde de 5 ms après le retune réel
             } else {
-                slot_ready_us = now_us() + 1000;
+                slot_ready_us = now_us() + 2000;
             }
             last_slot = slot;
             last_beacon_bucket = 99;
@@ -297,10 +297,11 @@ void run_master(IRadio* radio, uint32_t seed) {
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
 
-        // Fenêtre Downlink : après la garde dynamique -> 44.0 ms
-        if (now >= slot_ready_us && offset_us < 44000) {
+        // Fenêtre Downlink : +5.0 ms après retune -> 41.0 ms (9 ms de garde en fin de slot)
+        if (now >= slot_ready_us && offset_us < 41000) {
             ssize_t n = recv(udp_fd, payload_ptr, MAX_UDP_PAYLOAD, 0);
             if (n > 0) {
+                uint32_t cur_seq = video_pkt_seq++;
                 *hdr = FpvDownlinkFrame{};
                 hdr->seq_ctrl        = (seq_num++ << 4);
                 hdr->band_id         = active_band;
@@ -310,18 +311,25 @@ void run_master(IRadio* radio, uint32_t seed) {
                 hdr->echo_mask       = echo_mask.load();
                 hdr->echo_band       = echo_band.load();
                 hdr->echo_apply_slot = echo_apply_slot.load();
-                hdr->pkt_seq         = video_pkt_seq++;
+                hdr->pkt_seq         = cur_seq;
                 hdr->payload_len     = static_cast<uint16_t>(n);
 
                 size_t total_len = sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + static_cast<size_t>(n);
                 radio->send_packet(tx_buf.data(), total_len);
 
+                // Répétition radio des petits en-têtes H.265 (< 400 octets) avec même pkt_seq (dédupliqué côté Slave)
+                if (n < 400) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    hdr->seq_ctrl = (seq_num++ << 4);
+                    radio->send_packet(tx_buf.data(), total_len);
+                }
+
                 tx_bytes_sec += static_cast<uint64_t>(n);
                 tx_pkts_sec++;
                 std::this_thread::sleep_for(std::chrono::microseconds(250));
             } else {
-                uint32_t bucket = offset_us / 10000;
-                if (bucket != last_beacon_bucket && offset_us < 42000) {
+                uint32_t bucket = offset_us / 9000;
+                if (bucket != last_beacon_bucket && offset_us < 39000) {
                     *hdr = FpvDownlinkFrame{};
                     hdr->seq_ctrl        = (seq_num++ << 4);
                     hdr->band_id         = active_band;
@@ -447,6 +455,10 @@ void run_slave(IRadio* radio, uint32_t seed) {
             st.rx_ok.fetch_add(1);
 
             if (hdr->payload_len > 0) {
+                // Déduplication stricte : ignore toute répétition radio déjà envoyée à GStreamer
+                if (has_video_seq && hdr->pkt_seq <= last_video_seq) {
+                    return;
+                }
                 if (has_video_seq && hdr->pkt_seq > last_video_seq + 1) {
                     rx_lost_sec.fetch_add(hdr->pkt_seq - last_video_seq - 1);
                 }
@@ -571,8 +583,8 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 uplink_sent_this_slot = false;
             }
 
-            // Fenêtre Uplink TDD : 1 slot sur 4 (5 Hz) pour préserver le bus USB RX
-            if ((slot % 4 == 0) && offset_us >= 45000 && offset_us <= 48000 && !uplink_sent_this_slot) {
+            // Fenêtre Uplink TDD centrée au milieu de la garde silencieuse : 43.0 ms -> 46.0 ms (1 slot sur 4)
+            if ((slot % 4 == 0) && offset_us >= 43000 && offset_us <= 46000 && !uplink_sent_this_slot) {
                 const auto& band_chs = get_band_channels(active_band);
                 uint32_t new_mask = 0;
                 size_t active_cnt = 0;
