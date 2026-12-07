@@ -5,18 +5,17 @@ g++ -std=c++20 -O2 fpv_fhss.cpp -I../devourer/src ../devourer/build/libdevourer.
 ./fpv_fhss slave 
 
 gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
-  rtpjitterbuffer latency=60 drop-on-latency=true ! \
+  rtpjitterbuffer latency=50 drop-on-latency=true ! \
   rtph265depay ! h265parse ! avdec_h265 output-corrupt=true ! \
   videoconvert ! autovideosink sync=false
 
 
 ./fpv_fhss master 
 
-gst-launch-1.0 videotestsrc is-live=true ! \
-  video/x-raw,width=960,height=540,framerate=30/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=1200 key-int-max=10 option-string="slices=8:open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=1200:vbv-bufsize=200" ! \
-  rtph265pay config-interval=1 mtu=1200 pt=96 ! \
-  udpsink host=127.0.0.1 port=5600
+gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,width=960,height=540,framerate=30/1 ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=1200 key-int-max=10 \
+    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=1200:vbv-bufsize=200" ! \
+  rtph265pay config-interval=1 mtu=1200 pt=96 ! udpsink host=127.0.0.1 port=5600
 
 
 */
@@ -47,9 +46,9 @@ gst-launch-1.0 videotestsrc is-live=true ! \
 
 constexpr uint16_t TARGET_VID            = 0x0b05;
 constexpr uint16_t TARGET_PID            = 0x17d2;
-constexpr uint64_t SLOT_DURATION_US      = 100000; // 100 ms par slot (10 sauts/sec)
-constexpr uint64_t MASTER_ROLLBACK_SLOTS = 12;
-constexpr uint64_t SLAVE_ROLLBACK_SLOTS  = 6;
+constexpr uint64_t SLOT_DURATION_US      = 50000; // 50 ms par slot (20 sauts/sec)
+constexpr uint64_t MASTER_ROLLBACK_SLOTS = 20;
+constexpr uint64_t SLAVE_ROLLBACK_SLOTS  = 10;
 constexpr uint16_t UDP_VIDEO_PORT        = 5600;
 constexpr size_t   MAX_UDP_PAYLOAD       = 1400;
 constexpr float    MIN_SAFE_SNR_DB       = 11.0f;
@@ -124,6 +123,7 @@ struct AtomicChannelStats {
     uint32_t slots_used     = 0;
     uint64_t ban_until_slot = 0;
 };
+
 inline uint64_t now_us() {
     using namespace std::chrono;
     return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
@@ -176,6 +176,7 @@ void warmup_all_bands(IRadio* radio, uint8_t restore_ch) {
     }
     radio->FastRetune(restore_ch, true);
 }
+
 void run_master(IRadio* radio, uint32_t seed) {
     const auto table_2g = build_base_hop_table(CHANNELS_2G, seed);
     const auto table_5g = build_base_hop_table(CHANNELS_5G, seed);
@@ -245,7 +246,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (Slot 100ms | CCA OFF | MCS 3 SGI + STBC)\n";
+    std::cout << "[MASTER] Démarré (Slot 50ms | CCA ON | MCS 3 SGI + STBC)\n";
 
     while (g_running.load()) {
         uint64_t now = now_us();
@@ -288,7 +289,7 @@ void run_master(IRadio* radio, uint32_t seed) {
             if (target_ch != current_ch) {
                 radio->FastRetune(target_ch, true);
                 current_ch = target_ch;
-                slot_ready_us = now_us() + 5000;
+                slot_ready_us = now_us() + 4500;
             } else {
                 slot_ready_us = now_us() + 1500;
             }
@@ -298,8 +299,8 @@ void run_master(IRadio* radio, uint32_t seed) {
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
 
-        // Fenêtre Downlink : +5.0 ms après retune -> 86.0 ms
-        if (now >= slot_ready_us && offset_us < 86000) {
+        // Fenêtre Downlink : +4.5 ms après retune -> 43.0 ms
+        if (now >= slot_ready_us && offset_us < 43000) {
             ssize_t n = recv(udp_fd, payload_ptr, MAX_UDP_PAYLOAD, 0);
             if (n > 0) {
                 uint32_t cur_seq = video_pkt_seq++;
@@ -318,6 +319,7 @@ void run_master(IRadio* radio, uint32_t seed) {
                 size_t total_len = sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + static_cast<size_t>(n);
                 radio->send_packet(tx_buf.data(), total_len);
 
+                // Répétition radio des petits en-têtes H.265 (< 350 octets) avec même pkt_seq (dédupliqué côté Slave)
                 if (n < 350) {
                     std::this_thread::sleep_for(std::chrono::microseconds(250));
                     hdr->seq_ctrl = (seq_num++ << 4);
@@ -328,8 +330,8 @@ void run_master(IRadio* radio, uint32_t seed) {
                 tx_pkts_sec++;
                 std::this_thread::sleep_for(std::chrono::microseconds(250));
             } else {
-                uint32_t bucket = offset_us / 15000;
-                if (bucket != last_beacon_bucket && offset_us < 83000) {
+                uint32_t bucket = offset_us / 9000;
+                if (bucket != last_beacon_bucket && offset_us < 41000) {
                     *hdr = FpvDownlinkFrame{};
                     hdr->seq_ctrl        = (seq_num++ << 4);
                     hdr->band_id         = active_band;
@@ -365,6 +367,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     rx_thread.join();
     close(udp_fd);
 }
+
 void run_slave(IRadio* radio, uint32_t seed) {
     const auto table_2g = build_base_hop_table(CHANNELS_2G, seed);
     const auto table_5g = build_base_hop_table(CHANNELS_5G, seed);
@@ -426,12 +429,13 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 std::cout << "[SLAVE] Verrouillé sur " << (hdr->band_id == 1 ? "5GHz" : "2.4GHz")
                           << " (slot " << hdr->slot_index << ")\n";
             } else {
+                // Filtre asymétrique : suit les arrivées rapides (faible latence USB), ignore les pics de retard USB
                 int64_t prev = master_t0_est.load();
                 int64_t diff = est_t0 - prev;
-                if (std::abs(diff) < 6000) {
-                    master_t0_est.store(prev + (diff / 8));
-                } else {
-                    master_t0_est.store(est_t0);
+                if (diff < 0 && diff > -10000) {
+                    master_t0_est.store(prev + (diff / 4));
+                } else if (diff >= 0 && diff < 10000) {
+                    master_t0_est.store(prev + (diff / 32));
                 }
                 last_rx_slot.store(hdr->slot_index);
             }
@@ -472,6 +476,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
             }
         });
     });
+
     std::vector<uint8_t> uplink_buf(sizeof(FpvRadiotapTx) + sizeof(FpvUplinkFrame));
     auto* up_rtap = reinterpret_cast<FpvRadiotapTx*>(uplink_buf.data());
     auto* up_hdr  = reinterpret_cast<FpvUplinkFrame*>(uplink_buf.data() + sizeof(FpvRadiotapTx));
@@ -503,14 +508,14 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 if (last_slot != UINT64_MAX) {
                     auto& st = afh_stats[current_ch.load()];
                     st.slots_used++;
-                    if (st.slots_used >= 6) {
+                    if (st.slots_used >= 8) {
                         float sa = st.snr_a_x100.load() / 100.0f;
                         float sb = st.snr_b_x100.load() / 100.0f;
                         float eff_snr = 10.0f * std::log10(std::pow(10.0f, sa / 10.0f) + std::pow(10.0f, sb / 10.0f));
                         uint32_t ok_cnt = st.rx_ok.exchange(0);
 
                         if (ok_cnt == 0 || eff_snr < MIN_SAFE_SNR_DB) {
-                            st.ban_until_slot = slot + 80;
+                            st.ban_until_slot = slot + 120;
                             st.snr_a_x100.store(static_cast<int32_t>((MIN_SAFE_SNR_DB + 2.0f) * 100));
                             st.snr_b_x100.store(static_cast<int32_t>((MIN_SAFE_SNR_DB + 2.0f) * 100));
                         }
@@ -558,7 +563,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                     active_hop_table = apply_channel_mask(base_tbl, get_band_channels(active_band), active_mask);
                 }
 
-                if (slot > last_rx_slot.load() + 10) {
+                if (slot > last_rx_slot.load() + 15) {
                     locked.store(false);
                     active_band = 1;
                     active_mask = 0xFFFFFFFF;
@@ -582,7 +587,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 uplink_sent_this_slot = false;
             }
 
-            if ((slot % 2 == 0) && offset_us >= 89000 && offset_us <= 93000 && !uplink_sent_this_slot) {
+            if ((slot % 4 == 0) && offset_us >= 45000 && offset_us <= 48000 && !uplink_sent_this_slot) {
                 const auto& band_chs = get_band_channels(active_band);
                 uint32_t new_mask = 0;
                 size_t active_cnt = 0;
@@ -602,7 +607,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 if ((new_mask != active_mask || next_band != active_band) && pending_apply_slot == 0) {
                     pending_mask = new_mask;
                     pending_band = next_band;
-                    uint32_t lead = (next_band != active_band) ? 6 : 4;
+                    uint32_t lead = (next_band != active_band) ? 10 : 6;
                     pending_apply_slot = static_cast<uint32_t>(slot + lead);
                 }
 
@@ -616,7 +621,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 uplink_sent_this_slot = true;
             }
         } else {
-            uint64_t dwell_us = (scan_idx == 0) ? (SLOT_DURATION_US * 2) : SLOT_DURATION_US;
+            uint64_t dwell_us = (scan_idx == 0) ? (SLOT_DURATION_US * 3) : (SLOT_DURATION_US * 2);
             if (now - last_scan_us > dwell_us) {
                 scan_idx = (scan_idx + 1) % scan_list.size();
                 uint8_t next_scan = scan_list[scan_idx];
@@ -654,6 +659,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
     rx_thread.join();
     close(udp_fd);
 }
+
 int main(int argc, char* argv[]) {
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
@@ -703,7 +709,7 @@ int main(int argc, char* argv[]) {
 
     SelectedChannel cfg{start_ch, 0, CHANNEL_WIDTH_20};
     radio->InitWrite(cfg);
-    radio->SetCcaMode(true); // Indispensable pour l'AGC et la détection de préambule PHY sur RTL8812AU
+    radio->SetCcaMode(true); // Indispensable pour l'AGC et le préambule PHY RTL8812AU
 
     warmup_all_bands(radio.get(), start_ch);
 
@@ -721,4 +727,5 @@ int main(int argc, char* argv[]) {
     libusb_exit(ctx);
     return 0;
 }
+
 
