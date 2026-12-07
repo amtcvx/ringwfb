@@ -5,8 +5,8 @@ g++ -std=c++20 -O2 fpv_fhss.cpp -I../devourer/src ../devourer/build/libdevourer.
 ./fpv_fhss slave 
 
 gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
-  rtpjitterbuffer latency=25 drop-on-latency=true ! \
-  rtph265depay ! h265parse ! avdec_h265 output-corrupt=true ! \
+  rtpjitterbuffer latency=30 drop-on-latency=true ! \
+  rtph265depay ! avdec_h265 output-corrupt=true ! \
   videoconvert ! autovideosink sync=false
 
 
@@ -244,7 +244,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (Slot 50ms | Garde dynamique +2.5ms | MCS 3 SGI + STBC)\n";
+    std::cout << "[MASTER] Démarré (Slot 50ms | Pacing 250us | MCS 3 SGI + STBC)\n";
 
     while (g_running.load()) {
         uint64_t now = now_us();
@@ -287,7 +287,7 @@ void run_master(IRadio* radio, uint32_t seed) {
             if (target_ch != current_ch) {
                 radio->FastRetune(target_ch, true);
                 current_ch = target_ch;
-                slot_ready_us = now_us() + 2500; // Garde dynamique de 2.5 ms après la fin réelle du retune
+                slot_ready_us = now_us() + 2500;
             } else {
                 slot_ready_us = now_us() + 1000;
             }
@@ -316,15 +316,9 @@ void run_master(IRadio* radio, uint32_t seed) {
                 size_t total_len = sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + static_cast<size_t>(n);
                 radio->send_packet(tx_buf.data(), total_len);
 
-                if (n < 250) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(150));
-                    hdr->seq_ctrl = (seq_num++ << 4);
-                    radio->send_packet(tx_buf.data(), total_len);
-                }
-
                 tx_bytes_sec += static_cast<uint64_t>(n);
                 tx_pkts_sec++;
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
+                std::this_thread::sleep_for(std::chrono::microseconds(250));
             } else {
                 uint32_t bucket = offset_us / 10000;
                 if (bucket != last_beacon_bucket && offset_us < 42000) {
@@ -577,8 +571,8 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 uplink_sent_this_slot = false;
             }
 
-            // Fenêtre Uplink TDD : 44.5 ms -> 47.5 ms
-            if (offset_us >= 44500 && offset_us <= 47500 && !uplink_sent_this_slot) {
+            // Fenêtre Uplink TDD : 1 slot sur 4 (5 Hz) pour préserver le bus USB RX
+            if ((slot % 4 == 0) && offset_us >= 45000 && offset_us <= 48000 && !uplink_sent_this_slot) {
                 const auto& band_chs = get_band_channels(active_band);
                 uint32_t new_mask = 0;
                 size_t active_cnt = 0;
