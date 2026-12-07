@@ -1,0 +1,580 @@
+/*
+g++ -std=c++20 -O2 fpv_fhss.cpp -I../devourer/src ../devourer/build/libdevourer.a $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fpv_fhss
+
+./fpv_fhss master 
+
+./fpv_fhss slave 
+
+
+*/
+#include <algorithm>
+#include <arpa/inet.h>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstring>
+#include <fcntl.h>
+#include <iostream>
+#include <libusb-1.0/libusb.h>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#include "WiFiDriver.h"
+#include "IRadio.h"
+#include "RxPacket.h"
+#include "logger.h"
+
+constexpr uint16_t TARGET_VID            = 0x0b05;
+constexpr uint16_t TARGET_PID            = 0x17d2;
+constexpr uint64_t SLOT_DURATION_US      = 20000;
+constexpr uint64_t MASTER_ROLLBACK_SLOTS = 25;
+constexpr uint64_t SLAVE_ROLLBACK_SLOTS  = 10;
+constexpr uint16_t UDP_VIDEO_PORT        = 5600;
+constexpr size_t   MAX_UDP_PAYLOAD       = 1400;
+constexpr float    MIN_SAFE_SNR_DB       = 11.0f;
+
+std::atomic<bool> g_running{true};
+
+void handle_signal(int) {
+    g_running.store(false);
+}
+
+#pragma pack(push, 1)
+struct FpvRadiotapTx {
+    uint8_t  it_version  = 0;
+    uint8_t  it_pad      = 0;
+    uint16_t it_len      = 13;
+    uint32_t it_present  = (1 << 15) | (1 << 19);
+    uint16_t tx_flags    = 0x0008; // NOACK
+    uint8_t  mcs_known   = 0x17;   // BW | MCS | GI | STBC
+    uint8_t  mcs_flags   = 0x24;   // 20MHz | SGI | STBC 1-stream (2 antennes)
+    uint8_t  mcs_index   = 2;      // MCS 2 (Vidéo), MCS 1 (Uplink)
+};
+
+struct FpvDownlinkFrame {
+    uint16_t frame_control   = 0x0008;
+    uint16_t duration        = 0;
+    uint8_t  addr1[6]        = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    uint8_t  addr2[6]        = {0x57, 0x42, 0x00, 0x00, 0x00, 0x01};
+    uint8_t  addr3[6]        = {0x57, 0x42, 0x00, 0x00, 0x00, 0x01};
+    uint16_t seq_ctrl        = 0;
+    uint16_t magic           = 0xF912;
+    uint32_t slot_index      = 0;
+    uint16_t slot_offset_us  = 0;
+    uint16_t active_mask     = 0xFFFF;
+    uint16_t echo_mask       = 0xFFFF;
+    uint32_t echo_apply_slot = 0;
+    uint16_t payload_len     = 0;
+};
+
+struct FpvUplinkFrame {
+    uint16_t frame_control = 0x0008;
+    uint16_t duration      = 0;
+    uint8_t  addr1[6]      = {0x57, 0x42, 0x00, 0x00, 0x00, 0x01};
+    uint8_t  addr2[6]      = {0x57, 0x42, 0x00, 0x00, 0x00, 0x02};
+    uint8_t  addr3[6]      = {0x57, 0x42, 0x00, 0x00, 0x00, 0x01};
+    uint16_t seq_ctrl      = 0;
+    uint16_t magic         = 0x5550;
+    uint32_t slot_index    = 0;
+    uint16_t channel_mask  = 0xFFFF;
+    uint32_t apply_at_slot = 0;
+    uint16_t rc_channels[8]= {1500};
+};
+#pragma pack(pop)
+
+struct AtomicChannelStats {
+    std::atomic<int32_t>  snr_a_x100{1500};
+    std::atomic<int32_t>  snr_b_x100{1500};
+    std::atomic<uint32_t> rx_ok{0};
+    uint32_t slots_used     = 0;
+    uint64_t ban_until_slot = 0;
+};
+inline uint64_t now_us() {
+    using namespace std::chrono;
+    return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+std::vector<uint8_t> build_base_hop_table(const std::vector<uint8_t>& channels, uint32_t seed, size_t len = 256) {
+    std::vector<uint8_t> seq;
+    seq.reserve(len);
+    std::mt19937 rng(seed);
+    while (seq.size() < len) {
+        std::vector<uint8_t> block = channels;
+        std::shuffle(block.begin(), block.end(), rng);
+        if (!seq.empty() && block.size() > 1 && seq.back() == block.front()) {
+            std::swap(block.front(), block.back());
+        }
+        seq.insert(seq.end(), block.begin(), block.end());
+    }
+    seq.resize(len);
+    return seq;
+}
+
+std::vector<uint8_t> apply_channel_mask(const std::vector<uint8_t>& base_table,
+                                          const std::vector<uint8_t>& channels,
+                                          uint16_t mask) {
+    std::vector<uint8_t> valid;
+    for (size_t i = 0; i < channels.size() && i < 16; ++i) {
+        if (mask & (1u << i)) valid.push_back(channels[i]);
+    }
+    if (valid.empty()) return base_table;
+
+    std::vector<uint8_t> out = base_table;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (std::find(valid.begin(), valid.end(), out[i]) == valid.end()) {
+            out[i] = valid[i % valid.size()];
+        }
+    }
+    return out;
+}
+void run_master(IRadio* radio, const std::vector<uint8_t>& base_channels, const std::vector<uint8_t>& base_hop_table) {
+    auto active_hop_table = base_hop_table;
+
+    int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (udp_fd < 0) return;
+    fcntl(udp_fd, F_SETFL, fcntl(udp_fd, F_GETFL, 0) | O_NONBLOCK);
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(UDP_VIDEO_PORT);
+    if (bind(udp_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        close(udp_fd);
+        return;
+    }
+
+    std::atomic<uint64_t> current_slot_atomic{0};
+    std::atomic<uint64_t> last_uplink_slot{0};
+    std::atomic<uint16_t> echo_mask{0xFFFF};
+    std::atomic<uint32_t> echo_apply_slot{0};
+
+    std::thread rx_thread([&]() {
+        radio->StartRxLoop([&](const Packet& pkt) {
+            if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX || pkt.RxAtrib.crc_err) return;
+
+            const size_t fcs_len = pkt.RxAtrib.fcs_present ? 4 : 0;
+            if (pkt.Data.size() < sizeof(FpvUplinkFrame) + fcs_len) return;
+
+            const auto* up = reinterpret_cast<const FpvUplinkFrame*>(pkt.Data.data());
+            if (up->magic != 0x5550) return;
+
+            uint64_t slot = current_slot_atomic.load();
+            last_uplink_slot.store(slot);
+            if (up->apply_at_slot > slot) {
+                echo_mask.store(up->channel_mask);
+                echo_apply_slot.store(up->apply_at_slot);
+            }
+        });
+    });
+
+    std::vector<uint8_t> tx_buf(sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + MAX_UDP_PAYLOAD);
+    auto* rtap = reinterpret_cast<FpvRadiotapTx*>(tx_buf.data());
+    auto* hdr  = reinterpret_cast<FpvDownlinkFrame*>(tx_buf.data() + sizeof(FpvRadiotapTx));
+    uint8_t* payload_ptr = tx_buf.data() + sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame);
+    *rtap = FpvRadiotapTx{};
+    rtap->mcs_index = 2; // MCS 2 SGI + STBC (2 antennes)
+
+    const uint64_t t0 = now_us();
+    uint64_t last_slot = UINT64_MAX;
+    uint8_t current_ch = active_hop_table[0];
+    uint16_t active_mask = 0xFFFF;
+    uint16_t seq_num = 0;
+
+    uint64_t last_hb_us = t0;
+    uint64_t tx_bytes_sec = 0;
+    uint32_t tx_pkts_sec = 0;
+
+    std::cout << "[MASTER] Démarré en 20 MHz STBC+SGI sur UDP :" << UDP_VIDEO_PORT << " (Ctrl+C pour quitter)\n";
+
+    while (g_running.load()) {
+        uint64_t now = now_us();
+        uint64_t elapsed = now - t0;
+        uint64_t slot = elapsed / SLOT_DURATION_US;
+        uint32_t offset_us = static_cast<uint32_t>(elapsed % SLOT_DURATION_US);
+        current_slot_atomic.store(slot);
+
+        if (slot != last_slot) {
+            bool mask_changed = false;
+            uint32_t apply_slot = echo_apply_slot.load();
+            if (apply_slot != 0 && slot >= apply_slot) {
+                uint16_t target = echo_mask.load();
+                if (target != active_mask) {
+                    active_mask = target;
+                    mask_changed = true;
+                }
+                echo_apply_slot.store(0);
+            }
+
+            if (active_mask != 0xFFFF && (slot - last_uplink_slot.load() > MASTER_ROLLBACK_SLOTS)) {
+                active_mask = 0xFFFF;
+                echo_mask.store(0xFFFF);
+                echo_apply_slot.store(0);
+                mask_changed = true;
+            }
+
+            if (mask_changed) {
+                active_hop_table = apply_channel_mask(base_hop_table, base_channels, active_mask);
+            }
+
+            uint8_t target_ch = active_hop_table[slot % active_hop_table.size()];
+            if (target_ch != current_ch) {
+                radio->FastRetune(target_ch, true);
+                current_ch = target_ch;
+            }
+            last_slot = slot;
+            now = now_us();
+            offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
+        }
+
+        if (offset_us < 14000) {
+            ssize_t n = recv(udp_fd, payload_ptr, MAX_UDP_PAYLOAD, 0);
+            if (n > 0) {
+                *hdr = FpvDownlinkFrame{};
+                hdr->seq_ctrl        = (seq_num++ << 4);
+                hdr->slot_index      = static_cast<uint32_t>(slot);
+                hdr->slot_offset_us  = static_cast<uint16_t>(offset_us);
+                hdr->active_mask     = active_mask;
+                hdr->echo_mask       = echo_mask.load();
+                hdr->echo_apply_slot = echo_apply_slot.load();
+                hdr->payload_len     = static_cast<uint16_t>(n);
+                radio->send_packet(tx_buf.data(), sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + static_cast<size_t>(n));
+
+                tx_bytes_sec += static_cast<uint64_t>(n);
+                tx_pkts_sec++;
+            } else {
+                if (offset_us < 1000) {
+                    *hdr = FpvDownlinkFrame{};
+                    hdr->seq_ctrl        = (seq_num++ << 4);
+                    hdr->slot_index      = static_cast<uint32_t>(slot);
+                    hdr->slot_offset_us  = static_cast<uint16_t>(offset_us);
+                    hdr->active_mask     = active_mask;
+                    hdr->echo_mask       = echo_mask.load();
+                    hdr->echo_apply_slot = echo_apply_slot.load();
+                    hdr->payload_len     = 0;
+                    radio->send_packet(tx_buf.data(), sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame));
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(250));
+            }
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(300));
+        }
+
+        if (now - last_hb_us >= 1000000) {
+            uint32_t kbps = static_cast<uint32_t>((tx_bytes_sec * 8) / 1000);
+            std::cout << "[HB MASTER] Slot:" << slot
+                      << " | CH:" << static_cast<int>(current_ch)
+                      << " | Mask:0x" << std::hex << active_mask << std::dec
+                      << " | TX:" << kbps << " kbps (" << tx_pkts_sec << " pkt/s)\n";
+            tx_bytes_sec = 0;
+            tx_pkts_sec = 0;
+            last_hb_us = now;
+        }
+    }
+
+    radio->StopRxLoop();
+    rx_thread.join();
+    close(udp_fd);
+}
+void run_slave(IRadio* radio, const std::vector<uint8_t>& base_channels, const std::vector<uint8_t>& base_hop_table) {
+    auto active_hop_table = base_hop_table;
+
+    int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (udp_fd < 0) return;
+    sockaddr_in gs_addr{};
+    gs_addr.sin_family = AF_INET;
+    gs_addr.sin_port = htons(UDP_VIDEO_PORT);
+    inet_pton(AF_INET, "127.0.0.1", &gs_addr.sin_addr);
+
+    std::array<AtomicChannelStats, 256> afh_stats{};
+
+    std::atomic<bool> locked{false};
+    std::atomic<int64_t> master_t0_est{0};
+    std::atomic<uint64_t> last_rx_slot{0};
+    std::atomic<uint8_t> current_ch{base_channels[0]};
+    std::atomic<uint16_t> master_active_mask{0xFFFF};
+    std::atomic<uint16_t> rx_echo_mask{0xFFFF};
+    std::atomic<uint32_t> rx_echo_apply_slot{0};
+    std::atomic<uint64_t> rx_bytes_sec{0};
+    std::atomic<uint32_t> rx_pkts_sec{0};
+
+    std::thread rx_thread([&]() {
+        radio->StartRxLoop([&](const Packet& pkt) {
+            if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX || pkt.RxAtrib.crc_err) return;
+
+            const size_t fcs_len = pkt.RxAtrib.fcs_present ? 4 : 0;
+            if (pkt.Data.size() < sizeof(FpvDownlinkFrame) + fcs_len) return;
+
+            const auto* hdr = reinterpret_cast<const FpvDownlinkFrame*>(pkt.Data.data());
+            if (hdr->magic != 0xF912) return;
+            if (pkt.Data.size() < sizeof(FpvDownlinkFrame) + hdr->payload_len + fcs_len) return;
+
+            uint64_t rx_now = now_us();
+            uint64_t master_elapsed = (static_cast<uint64_t>(hdr->slot_index) * SLOT_DURATION_US) + hdr->slot_offset_us;
+            int64_t est_t0 = static_cast<int64_t>(rx_now) - static_cast<int64_t>(master_elapsed);
+
+            if (!locked.load()) {
+                master_t0_est.store(est_t0);
+                locked.store(true);
+                std::cout << "[SLAVE] Verrouillé sur slot " << hdr->slot_index << "\n";
+            } else {
+                int64_t prev = master_t0_est.load();
+                master_t0_est.store((prev * 3 + est_t0) / 4);
+            }
+
+            last_rx_slot.store(hdr->slot_index);
+            master_active_mask.store(hdr->active_mask);
+            rx_echo_mask.store(hdr->echo_mask);
+            rx_echo_apply_slot.store(hdr->echo_apply_slot);
+
+            uint8_t ch = current_ch.load();
+            auto& st = afh_stats[ch];
+            if (pkt.RxAtrib.physt) {
+                int snr_a = std::max<int>(0, pkt.RxAtrib.snr[0]);
+                int snr_b = std::max<int>(0, pkt.RxAtrib.snr[1]);
+                int32_t old_a = st.snr_a_x100.load();
+                int32_t old_b = st.snr_b_x100.load();
+                st.snr_a_x100.store((old_a * 85 + snr_a * 1500) / 100);
+                st.snr_b_x100.store((old_b * 85 + snr_b * 1500) / 100);
+            }
+            st.rx_ok.fetch_add(1);
+
+            if (hdr->payload_len > 0) {
+                const uint8_t* video_ptr = pkt.Data.data() + sizeof(FpvDownlinkFrame);
+                sendto(udp_fd, video_ptr, hdr->payload_len, 0,
+                       reinterpret_cast<sockaddr*>(&gs_addr), sizeof(gs_addr));
+                rx_bytes_sec.fetch_add(hdr->payload_len);
+                rx_pkts_sec.fetch_add(1);
+            }
+        });
+    });
+    std::vector<uint8_t> uplink_buf(sizeof(FpvRadiotapTx) + sizeof(FpvUplinkFrame));
+    auto* up_rtap = reinterpret_cast<FpvRadiotapTx*>(uplink_buf.data());
+    auto* up_hdr  = reinterpret_cast<FpvUplinkFrame*>(uplink_buf.data() + sizeof(FpvRadiotapTx));
+    *up_rtap = FpvRadiotapTx{};
+    up_rtap->mcs_index = 1; // MCS 1 SGI + STBC pour le lien de contrôle montant
+
+    uint64_t last_slot = UINT64_MAX;
+    uint16_t active_mask = 0xFFFF;
+    uint16_t pending_mask = 0xFFFF;
+    uint32_t pending_apply_slot = 0;
+    bool uplink_sent_this_slot = false;
+    size_t scan_idx = 0;
+    uint64_t last_scan_us = now_us();
+    uint64_t last_hb_us = last_scan_us;
+
+    std::cout << "[SLAVE] Démarré en 20 MHz, recherche du Master... (Ctrl+C pour quitter)\n";
+
+    while (g_running.load()) {
+        uint64_t now = now_us();
+
+        if (locked.load()) {
+            int64_t synced_elapsed = static_cast<int64_t>(now) - master_t0_est.load();
+            if (synced_elapsed < 0) synced_elapsed = 0;
+            uint64_t slot = static_cast<uint64_t>(synced_elapsed) / SLOT_DURATION_US;
+            uint32_t offset_us = static_cast<uint32_t>(synced_elapsed % SLOT_DURATION_US);
+
+            if (slot != last_slot) {
+                if (last_slot != UINT64_MAX) {
+                    auto& st = afh_stats[current_ch.load()];
+                    st.slots_used++;
+                    if (st.slots_used >= 8) {
+                        float sa = st.snr_a_x100.load() / 100.0f;
+                        float sb = st.snr_b_x100.load() / 100.0f;
+                        float eff_snr = 10.0f * std::log10(std::pow(10.0f, sa / 10.0f) + std::pow(10.0f, sb / 10.0f));
+                        uint32_t ok_cnt = st.rx_ok.exchange(0);
+
+                        if (eff_snr < MIN_SAFE_SNR_DB || ok_cnt < 3) {
+                            st.ban_until_slot = slot + 250;
+                            st.snr_a_x100.store(static_cast<int32_t>((MIN_SAFE_SNR_DB + 2.0f) * 100));
+                            st.snr_b_x100.store(static_cast<int32_t>((MIN_SAFE_SNR_DB + 2.0f) * 100));
+                        }
+                        st.slots_used = 0;
+                    }
+                }
+
+                bool table_changed = false;
+                bool confirmed = (pending_apply_slot != 0 &&
+                                  rx_echo_mask.load() == pending_mask &&
+                                  rx_echo_apply_slot.load() == pending_apply_slot);
+
+                if (pending_apply_slot != 0) {
+                    if (slot == pending_apply_slot - 1 && !confirmed) {
+                        pending_apply_slot = 0;
+                        pending_mask = active_mask;
+                    } else if (slot >= pending_apply_slot && confirmed) {
+                        active_mask = pending_mask;
+                        pending_apply_slot = 0;
+                        table_changed = true;
+                    }
+                }
+
+                uint16_t m_mask = master_active_mask.load();
+                if (pending_apply_slot == 0 && m_mask != active_mask) {
+                    active_mask = m_mask;
+                    table_changed = true;
+                }
+
+                if (active_mask != 0xFFFF && (slot - last_rx_slot.load() > SLAVE_ROLLBACK_SLOTS)) {
+                    active_mask = 0xFFFF;
+                    pending_apply_slot = 0;
+                    table_changed = true;
+                }
+
+                if (table_changed) {
+                    active_hop_table = apply_channel_mask(base_hop_table, base_channels, active_mask);
+                }
+
+                if (slot > last_rx_slot.load() + 3) {
+                    locked.store(false);
+                    active_mask = 0xFFFF;
+                    active_hop_table = base_hop_table;
+                    scan_idx = 0;
+                    radio->FastRetune(base_channels[0], true);
+                    current_ch.store(base_channels[0]);
+                    last_scan_us = now;
+                    continue;
+                }
+
+                uint8_t target_ch = active_hop_table[slot % active_hop_table.size()];
+                if (target_ch != current_ch.load()) {
+                    radio->FastRetune(target_ch, true);
+                    current_ch.store(target_ch);
+                }
+
+                last_slot = slot;
+                uplink_sent_this_slot = false;
+            }
+
+            if (offset_us >= 15200 && offset_us <= 17000 && !uplink_sent_this_slot) {
+                uint16_t new_mask = 0;
+                size_t active_cnt = 0;
+                for (size_t i = 0; i < base_channels.size() && i < 16; ++i) {
+                    if (slot >= afh_stats[base_channels[i]].ban_until_slot) {
+                        new_mask |= (1u << i);
+                        active_cnt++;
+                    }
+                }
+                if (active_cnt < 2) new_mask = 0xFFFF;
+
+                if (new_mask != active_mask && pending_apply_slot == 0) {
+                    pending_mask = new_mask;
+                    pending_apply_slot = static_cast<uint32_t>(slot + 10);
+                }
+
+                *up_hdr = FpvUplinkFrame{};
+                up_hdr->slot_index    = static_cast<uint32_t>(slot);
+                up_hdr->channel_mask  = (pending_apply_slot != 0) ? pending_mask : active_mask;
+                up_hdr->apply_at_slot = pending_apply_slot;
+
+                radio->send_packet(uplink_buf.data(), uplink_buf.size());
+                uplink_sent_this_slot = true;
+            }
+        } else {
+            uint64_t dwell_us = (scan_idx == 0) ? (SLOT_DURATION_US * 6) : (SLOT_DURATION_US * 2);
+            if (now - last_scan_us > dwell_us) {
+                scan_idx = (scan_idx + 1) % base_channels.size();
+                uint8_t next_scan = base_channels[scan_idx];
+                radio->FastRetune(next_scan, true);
+                current_ch.store(next_scan);
+                last_scan_us = now;
+            }
+        }
+
+        if (now - last_hb_us >= 1000000) {
+            uint64_t bytes = rx_bytes_sec.exchange(0);
+            uint32_t pkts  = rx_pkts_sec.exchange(0);
+            uint32_t kbps  = static_cast<uint32_t>((bytes * 8) / 1000);
+            uint8_t ch     = current_ch.load();
+
+            float snr_a = afh_stats[ch].snr_a_x100.load() / 100.0f;
+            float snr_b = afh_stats[ch].snr_b_x100.load() / 100.0f;
+
+            std::cout << "[HB SLAVE] " << (locked.load() ? "LOCKED" : "SEARCH")
+                      << " | CH:" << static_cast<int>(ch)
+                      << " | SNR A/B:" << static_cast<int>(snr_a) << "/" << static_cast<int>(snr_b) << " dB"
+                      << " | Mask:0x" << std::hex << active_mask << std::dec
+                      << " | RX:" << kbps << " kbps (" << pkts << " pkt/s)\n";
+            last_hb_us = now;
+        }
+
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+    }
+
+    radio->StopRxLoop();
+    rx_thread.join();
+    close(udp_fd);
+}
+int main(int argc, char* argv[]) {
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+
+    if (argc < 2 || (std::string(argv[1]) != "master" && std::string(argv[1]) != "slave")) {
+        std::cerr << "Usage: " << argv[0] << " <master|slave>\n";
+        return 1;
+    }
+
+    const bool is_master = (std::string(argv[1]) == "master");
+    const std::vector<uint8_t> base_channels = {36, 40, 44, 48, 149, 153, 157, 161};
+    const uint32_t seed = 0x12345678;
+    const auto base_hop_table = build_base_hop_table(base_channels, seed);
+
+    libusb_context* ctx = nullptr;
+    libusb_init(&ctx);
+    libusb_device_handle* handle = libusb_open_device_with_vid_pid(ctx, TARGET_VID, TARGET_PID);
+    if (!handle) {
+        std::cerr << "[ERREUR] Dongle 0b05:17d2 introuvable.\n";
+        libusb_exit(ctx);
+        return 1;
+    }
+    if (libusb_kernel_driver_active(handle, 0) == 1) {
+        libusb_detach_kernel_driver(handle, 0);
+    }
+    if (libusb_claim_interface(handle, 0) < 0) {
+        std::cerr << "[ERREUR] Interface USB 0 occupée.\n";
+        libusb_close(handle);
+        libusb_exit(ctx);
+        return 1;
+    }
+
+    auto logger = std::make_shared<Logger>();
+    logger->set_level(Logger::Level::Warn);
+    logger->events().configure(nullptr);
+
+    WiFiDriver driver(logger);
+    auto radio = driver.CreateRadio(handle, ctx);
+    if (!radio) {
+        std::cerr << "[ERREUR] CreateRadio a échoué.\n";
+        libusb_release_interface(handle, 0);
+        libusb_close(handle);
+        libusb_exit(ctx);
+        return 1;
+    }
+
+    uint8_t start_ch = is_master ? base_hop_table[0] : base_channels[0];
+    SelectedChannel cfg{start_ch, 0, CHANNEL_WIDTH_20};
+    radio->InitWrite(cfg);
+    radio->SetCcaMode(true);
+
+    if (is_master) {
+        run_master(radio.get(), base_channels, base_hop_table);
+    } else {
+        run_slave(radio.get(), base_channels, base_hop_table);
+    }
+
+    std::cout << "\n[SYSTEM] Arrêt propre du matériel radio et libération USB...\n";
+    radio->Stop();
+    radio.reset();
+    libusb_release_interface(handle, 0);
+    libusb_close(handle);
+    libusb_exit(ctx);
+    return 0;
+}
+
