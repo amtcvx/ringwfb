@@ -97,7 +97,7 @@ struct FpvDownlinkFrame {
     uint8_t  echo_band       = 1;
     uint32_t echo_apply_slot = 0;
     uint32_t pkt_seq         = 0;
-    uint8_t  end_of_slot     = 0;      // 1 = Dernier paquet du slot, le Slave peut basculer
+    uint8_t  end_of_slot     = 0;
     uint16_t payload_len     = 0;
 };
 
@@ -241,12 +241,13 @@ void run_master(IRadio* radio, uint32_t seed) {
     uint32_t video_pkt_seq = 0;
     uint32_t last_beacon_bucket = 99;
     bool eos_sent_this_slot = false;
+    bool first_pkt_in_slot = true;
 
     uint64_t last_hb_us = t0;
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (Slot 50ms | Saut piloté EOS | MCS 3 SGI + STBC)\n";
+    std::cout << "[MASTER] Démarré (Slot 50ms | Garde 8ms + Protection 1er paquet | MCS 3 SGI + STBC)\n";
 
     while (g_running.load()) {
         uint64_t now = now_us();
@@ -289,18 +290,19 @@ void run_master(IRadio* radio, uint32_t seed) {
             if (target_ch != current_ch) {
                 radio->FastRetune(target_ch, true);
                 current_ch = target_ch;
-                slot_ready_us = now_us() + 4500;
+                slot_ready_us = now_us() + 8000; // Garde de 8.0 ms pour calibration PLL/VCO sur grands sauts
             } else {
-                slot_ready_us = now_us() + 1500;
+                slot_ready_us = now_us() + 2000;
             }
             last_slot = slot;
             last_beacon_bucket = 99;
             eos_sent_this_slot = false;
+            first_pkt_in_slot = true;
             now = now_us();
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
 
-        // Fenêtre Downlink : +4.5 ms après retune -> 43.0 ms
+        // Fenêtre Downlink : +8.0 ms après retune -> 43.0 ms
         if (now >= slot_ready_us && offset_us < 43000) {
             ssize_t n = recv(udp_fd, payload_ptr, MAX_UDP_PAYLOAD, 0);
             if (n > 0) {
@@ -321,10 +323,12 @@ void run_master(IRadio* radio, uint32_t seed) {
                 size_t total_len = sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + static_cast<size_t>(n);
                 radio->send_packet(tx_buf.data(), total_len);
 
-                if (n < 350) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(250));
+                // Répétition du 1er paquet du slot ou des petits en-têtes H.265 (< 350 octets)
+                if (first_pkt_in_slot || n < 350) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(350));
                     hdr->seq_ctrl = (seq_num++ << 4);
                     radio->send_packet(tx_buf.data(), total_len);
+                    first_pkt_in_slot = false;
                 }
 
                 tx_bytes_sec += static_cast<uint64_t>(n);
@@ -350,7 +354,6 @@ void run_master(IRadio* radio, uint32_t seed) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
         } else if (offset_us >= 43500 && offset_us < 44800 && !eos_sent_this_slot) {
-            // Signal de fin de slot (EOS) : ordonne au Slave de basculer sur le canal suivant
             *hdr = FpvDownlinkFrame{};
             hdr->seq_ctrl        = (seq_num++ << 4);
             hdr->band_id         = active_band;
@@ -523,10 +526,6 @@ void run_slave(IRadio* radio, uint32_t seed) {
             uint64_t clock_slot = static_cast<uint64_t>(synced_elapsed) / SLOT_DURATION_US;
             uint32_t offset_us  = static_cast<uint32_t>(synced_elapsed % SLOT_DURATION_US);
 
-            // Détermine le slot cible :
-            // - Au démarrage : clock_slot
-            // - Ensuite : bascule immédiatement dès réception du signal EOS (eos_next_slot)
-            //   ou par secours à 47.5 ms (2.5 ms avant la fin du slot) si EOS a été manqué.
             uint64_t target_slot = clock_slot;
             if (tuned_slot != UINT64_MAX) {
                 uint64_t eos = eos_next_slot.load();
@@ -625,7 +624,6 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 uplink_sent_this_slot = false;
             }
 
-            // Uplink TDD pendant la garde silencieuse avant le saut (45.0 -> 47.0 ms, 1 slot sur 4)
             if ((clock_slot % 4 == 0) && offset_us >= 45000 && offset_us <= 47000 && !uplink_sent_this_slot) {
                 const auto& band_chs = get_band_channels(active_band);
                 uint32_t new_mask = 0;
