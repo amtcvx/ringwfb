@@ -4,12 +4,19 @@ g++ -std=c++20 -O2 fpv_fhss.cpp -I../devourer/src ../devourer/build/libdevourer.
 
 ./fpv_fhss slave 
 
-gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! rtpjitterbuffer latency=100 drop-on-latency=true ! rtph265depay ! h265parse ! avdec_h265 output-corrupt=true ! videoconvert ! autovideosink sync=false
+gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
+  rtpjitterbuffer latency=60 drop-on-latency=true ! \
+  rtph265depay ! h265parse ! avdec_h265 output-corrupt=true ! \
+  videoconvert ! autovideosink sync=false
 
 
 ./fpv_fhss master 
 
-gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,width=960,height=540,framerate=30/1 ! x265enc tune=zerolatency speed-preset=ultrafast bitrate=1200 key-int-max=10 option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=1200:vbv-bufsize=200" ! rtph265pay config-interval=1 mtu=1200 pt=96 ! udpsink host=127.0.0.1 port=5600
+gst-launch-1.0 videotestsrc is-live=true ! \
+  video/x-raw,width=960,height=540,framerate=30/1 ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=1200 key-int-max=10 option-string="slices=8:open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=1200:vbv-bufsize=200" ! \
+  rtph265pay config-interval=1 mtu=1200 pt=96 ! \
+  udpsink host=127.0.0.1 port=5600
 
 
 */
@@ -696,7 +703,7 @@ int main(int argc, char* argv[]) {
 
     SelectedChannel cfg{start_ch, 0, CHANNEL_WIDTH_20};
     radio->InitWrite(cfg);
-    radio->SetCcaMode(false); // Désactive Listen-Before-Talk pour éviter les pauses TX sur canaux occupés
+    radio->SetCcaMode(true); // Indispensable pour l'AGC et la détection de préambule PHY sur RTL8812AU
 
     warmup_all_bands(radio.get(), start_ch);
 
