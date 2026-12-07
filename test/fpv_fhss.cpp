@@ -76,9 +76,9 @@ struct FpvRadiotapTx {
     uint16_t it_len      = 13;
     uint32_t it_present  = (1 << 15) | (1 << 19);
     uint16_t tx_flags    = 0x0008; // NOACK
-    uint8_t  mcs_known   = 0x17;   // BW | MCS | GI | STBC
-    uint8_t  mcs_flags   = 0x24;   // 20MHz | SGI | STBC 1-stream (2 antennes)
-    uint8_t  mcs_index   = 3;      // MCS 3 SGI (Vidéo), MCS 1 SGI (Uplink)
+    uint8_t  mcs_known   = 0x07;   // BW | MCS | GI
+    uint8_t  mcs_flags   = 0x04;   // 20MHz | SGI (sans STBC)
+    uint8_t  mcs_index   = 3;      // MCS 3 SGI
 };
 
 struct FpvDownlinkFrame {
@@ -323,10 +323,9 @@ void run_master(IRadio* radio, uint32_t seed) {
                     hdr->seq_ctrl = (seq_num++ << 4);
                     radio->send_packet(tx_buf.data(), total_len);
                 }
-
                 tx_bytes_sec += static_cast<uint64_t>(n);
                 tx_pkts_sec++;
-                std::this_thread::sleep_for(std::chrono::microseconds(250));
+                std::this_thread::sleep_for(std::chrono::microseconds(800));
             } else {
                 uint32_t bucket = offset_us / 9000;
                 if (bucket != last_beacon_bucket && offset_us < 39000) {
@@ -583,8 +582,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 uplink_sent_this_slot = false;
             }
 
-            // Fenêtre Uplink TDD centrée au milieu de la garde silencieuse : 43.0 ms -> 46.0 ms (1 slot sur 4)
-            if ((slot % 4 == 0) && offset_us >= 43000 && offset_us <= 46000 && !uplink_sent_this_slot) {
+	    if ((slot % 4 == 0) && offset_us >= 46500 && offset_us <= 48500 && !uplink_sent_this_slot) {
                 const auto& band_chs = get_band_channels(active_band);
                 uint32_t new_mask = 0;
                 size_t active_cnt = 0;
