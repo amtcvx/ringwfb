@@ -218,12 +218,17 @@ void run_master(IRadio* radio, uint32_t seed) {
         });
     });
 
-    std::vector<uint8_t> tx_buf(sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + MAX_UDP_PAYLOAD);
-    auto* rtap = reinterpret_cast<FpvRadiotapTx*>(tx_buf.data());
-    auto* hdr  = reinterpret_cast<FpvDownlinkFrame*>(tx_buf.data() + sizeof(FpvRadiotapTx));
-    uint8_t* payload_ptr = tx_buf.data() + sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame);
-    *rtap = FpvRadiotapTx{};
-    rtap->mcs_index = 3; // MCS 3 SGI + STBC (28.9 Mbps 1SS / 57.8 Mbps 2SS)
+    // Préparation du pool Batch TX (8 trames par transfert USB bulk-OUT)
+    constexpr size_t BATCH_SIZE = 8;
+    constexpr size_t MAX_FRAME_BYTES = sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + MAX_UDP_PAYLOAD;
+    std::vector<std::vector<uint8_t>> batch_bufs(BATCH_SIZE, std::vector<uint8_t>(MAX_FRAME_BYTES));
+    std::array<TxPacketView, BATCH_SIZE> batch_views{};
+
+    for (size_t i = 0; i < BATCH_SIZE; ++i) {
+        auto* r = reinterpret_cast<FpvRadiotapTx*>(batch_bufs[i].data());
+        *r = FpvRadiotapTx{};
+        r->mcs_index = 3; // MCS 3 SGI + STBC
+    }
 
     const uint64_t t0 = now_us();
     uint64_t last_slot = UINT64_MAX;
@@ -237,7 +242,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (MCS 3 SGI + STBC | 24 canaux 5G + 13 canaux 2.4G)\n";
+    std::cout << "[MASTER] Démarré (Batch TX x8 | MCS 3 SGI + STBC | 24 canaux 5G + 13 canaux 2.4G)\n";
 
     while (g_running.load()) {
         uint64_t now = now_us();
@@ -287,54 +292,68 @@ void run_master(IRadio* radio, uint32_t seed) {
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
 
-        // Fenêtre Downlink : 4.0 ms -> 19.5 ms (garantit que le Slave a fini son FastRetune)
-        if (offset_us >= 4000 && offset_us < 19500) {
-            ssize_t n = recv(udp_fd, payload_ptr, MAX_UDP_PAYLOAD, 0);
-            if (n > 0) {
-                *hdr = FpvDownlinkFrame{};
-                hdr->seq_ctrl        = (seq_num++ << 4);
-                hdr->band_id         = active_band;
-                hdr->slot_index      = static_cast<uint32_t>(slot);
-                hdr->slot_offset_us  = static_cast<uint16_t>(offset_us);
-                hdr->active_mask     = active_mask;
-                hdr->echo_mask       = echo_mask.load();
-                hdr->echo_band       = echo_band.load();
-                hdr->echo_apply_slot = echo_apply_slot.load();
-                hdr->pkt_seq         = video_pkt_seq++;
-                hdr->payload_len     = static_cast<uint16_t>(n);
+        // Fenêtre Downlink : 3.5 ms -> 19.5 ms avec Batch TX USB
+        if (offset_us >= 3500 && offset_us < 19500) {
+            size_t batch_count = 0;
 
-                size_t frame_len = sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + static_cast<size_t>(n);
-                radio->send_packet(tx_buf.data(), frame_len);
+            while (batch_count < BATCH_SIZE) {
+                uint8_t* buf = batch_bufs[batch_count].data();
+                auto* h      = reinterpret_cast<FpvDownlinkFrame*>(buf + sizeof(FpvRadiotapTx));
+                uint8_t* pay = buf + sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame);
 
-                // Duplication sans latence des petits paquets RTP (VPS/SPS/PPS < 250 octets)
-                if (n < 250) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(120));
-                    hdr->seq_ctrl = (seq_num++ << 4);
-                    radio->send_packet(tx_buf.data(), frame_len);
-                }
+                ssize_t n = recv(udp_fd, pay, MAX_UDP_PAYLOAD, 0);
+                if (n <= 0) break;
+
+                *h = FpvDownlinkFrame{};
+                h->seq_ctrl        = (seq_num++ << 4);
+                h->band_id         = active_band;
+                h->slot_index      = static_cast<uint32_t>(slot);
+                h->slot_offset_us  = static_cast<uint16_t>(offset_us);
+                h->active_mask     = active_mask;
+                h->echo_mask       = echo_mask.load();
+                h->echo_band       = echo_band.load();
+                h->echo_apply_slot = echo_apply_slot.load();
+                h->pkt_seq         = video_pkt_seq++;
+                h->payload_len     = static_cast<uint16_t>(n);
+
+                size_t total_len = sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + static_cast<size_t>(n);
+                batch_views[batch_count] = TxPacketView{buf, total_len};
+                batch_count++;
 
                 tx_bytes_sec += static_cast<uint64_t>(n);
                 tx_pkts_sec++;
 
-                // Micro-pacing USB de 120 µs pour éviter toute saturation du FIFO TX RTL8812AU
-                std::this_thread::sleep_for(std::chrono::microseconds(120));
+                // Duplication dans le même batch pour les petits en-têtes RTP (< 250 octets)
+                if (n < 250 && batch_count < BATCH_SIZE) {
+                    std::memcpy(batch_bufs[batch_count].data(), buf, total_len);
+                    auto* h_dup = reinterpret_cast<FpvDownlinkFrame*>(batch_bufs[batch_count].data() + sizeof(FpvRadiotapTx));
+                    h_dup->seq_ctrl = (seq_num++ << 4);
+                    batch_views[batch_count] = TxPacketView{batch_bufs[batch_count].data(), total_len};
+                    batch_count++;
+                }
+            }
+
+            if (batch_count > 0) {
+                radio->send_packets(batch_views.data(), batch_count);
             } else {
                 uint32_t bucket = offset_us / 4500;
-                if (bucket != last_beacon_bucket && offset_us >= 4500 && offset_us < 18500) {
-                    *hdr = FpvDownlinkFrame{};
-                    hdr->seq_ctrl        = (seq_num++ << 4);
-                    hdr->band_id         = active_band;
-                    hdr->slot_index      = static_cast<uint32_t>(slot);
-                    hdr->slot_offset_us  = static_cast<uint16_t>(offset_us);
-                    hdr->active_mask     = active_mask;
-                    hdr->echo_mask       = echo_mask.load();
-                    hdr->echo_band       = echo_band.load();
-                    hdr->echo_apply_slot = echo_apply_slot.load();
-                    hdr->payload_len     = 0;
-                    radio->send_packet(tx_buf.data(), sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame));
+                if (bucket != last_beacon_bucket && offset_us >= 4000 && offset_us < 18500) {
+                    uint8_t* buf = batch_bufs[0].data();
+                    auto* h = reinterpret_cast<FpvDownlinkFrame*>(buf + sizeof(FpvRadiotapTx));
+                    *h = FpvDownlinkFrame{};
+                    h->seq_ctrl        = (seq_num++ << 4);
+                    h->band_id         = active_band;
+                    h->slot_index      = static_cast<uint32_t>(slot);
+                    h->slot_offset_us  = static_cast<uint16_t>(offset_us);
+                    h->active_mask     = active_mask;
+                    h->echo_mask       = echo_mask.load();
+                    h->echo_band       = echo_band.load();
+                    h->echo_apply_slot = echo_apply_slot.load();
+                    h->payload_len     = 0;
+                    radio->send_packet(buf, sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame));
                     last_beacon_bucket = bucket;
                 }
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
             }
         } else {
             std::this_thread::sleep_for(std::chrono::microseconds(150));
