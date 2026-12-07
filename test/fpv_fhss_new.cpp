@@ -170,25 +170,6 @@ void enable_realtime_priority() {
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
 }
 
-bool is_h265_key_rtp_packet(const uint8_t* rtp, size_t len) {
-    if (len < 15) return false;
-    uint8_t cc = rtp[0] & 0x0F;
-    size_t hdr_len = 12 + cc * 4;
-    if (rtp[0] & 0x10) {
-        if (len < hdr_len + 4) return false;
-        uint16_t ext_words = (static_cast<uint16_t>(rtp[hdr_len + 2]) << 8) | rtp[hdr_len + 3];
-        hdr_len += 4 + ext_words * 4;
-    }
-    if (len <= hdr_len + 2) return false;
-
-    const uint8_t* payload = rtp + hdr_len;
-    uint8_t nal_type = (payload[0] >> 1) & 0x3F;
-    if (nal_type == 49) {
-        nal_type = payload[2] & 0x3F;
-    }
-    return (nal_type >= 19 && nal_type <= 21) || (nal_type >= 32 && nal_type <= 34);
-}
-
 inline const std::vector<uint8_t>& get_band_channels(uint8_t band_id) {
     return (band_id == 0) ? CHANNELS_2G : CHANNELS_5G;
 }
@@ -308,13 +289,12 @@ void run_master(IRadio* radio, uint32_t seed) {
     uint32_t video_pkt_seq = 0;
     uint32_t last_beacon_bucket = 99;
     bool eos_sent_this_slot = false;
-    int burst_dup_count = 1;
 
     uint64_t last_hb_us = t0;
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (Slot 50ms / 20Hz | CCA ON + AFH Loss-Aware + Double EOS | MCS 3 SGI + STBC)\n";
+    std::cout << "[MASTER] Démarré (Slot 50ms / 20Hz | Duplication intégrale 2x + AFH Loss-Aware | MCS 3 SGI + STBC)\n";
     while (g_running.load()) {
         uint64_t now = now_us();
         uint64_t elapsed = now - t0;
@@ -363,7 +343,6 @@ void run_master(IRadio* radio, uint32_t seed) {
             last_slot = slot;
             last_beacon_bucket = 99;
             eos_sent_this_slot = false;
-            burst_dup_count = 1;
             now = now_us();
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
@@ -388,19 +367,18 @@ void run_master(IRadio* radio, uint32_t seed) {
                 size_t total_len = sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + static_cast<size_t>(n);
                 radio->send_packet(tx_buf.data(), total_len);
 
-                bool is_critical = (burst_dup_count > 0) || (n < 300) ||
-                                   is_h265_key_rtp_packet(payload_ptr, static_cast<size_t>(n));
-                if (is_critical && (offset_us + 800 < DOWNLINK_END_US)) {
-                    precise_sleep_until(now_us() + 300);
+                // Duplication intégrale (100 % des paquets vidéo envoyés 2 fois)
+                if (offset_us + 700 < DOWNLINK_END_US) {
+                    precise_sleep_until(now_us() + 250);
                     hdr->seq_ctrl = (seq_num++ << 4);
                     radio->send_packet(tx_buf.data(), total_len);
-                    if (burst_dup_count > 0) burst_dup_count--;
                 }
 
                 tx_bytes_sec += static_cast<uint64_t>(n);
                 tx_pkts_sec++;
 
-                uint64_t pacing_us = std::max<uint64_t>(80, static_cast<uint64_t>(n) / 3);
+                // Pacing ajusté (~180 µs pour 1100 octets) pour absorber la double émission
+                uint64_t pacing_us = std::max<uint64_t>(60, static_cast<uint64_t>(n) / 6);
                 precise_sleep_until(now_us() + pacing_us);
             } else {
                 uint32_t bucket = offset_us / 10000;
@@ -564,7 +542,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                     if (last_video_seq > hdr->pkt_seq && (last_video_seq - hdr->pkt_seq) > 100) {
                         has_video_seq = false;
                     } else if (hdr->pkt_seq <= last_video_seq) {
-                        return;
+                        return; // Filtre instantanément la copie dupliquée si la 1ère a déjà été reçue
                     } else if (hdr->pkt_seq > last_video_seq + 1) {
                         uint32_t lost_now = hdr->pkt_seq - last_video_seq - 1;
                         rx_lost_sec.fetch_add(lost_now);
@@ -878,7 +856,7 @@ int main(int argc, char* argv[]) {
 
     SelectedChannel cfg{start_ch, 0, CHANNEL_WIDTH_20};
     radio->InitWrite(cfg);
-    radio->SetCcaMode(true); // CCA actif pour éviter les collisions avec le Wi-Fi voisin
+    radio->SetCcaMode(true);
 
     warmup_all_bands(radio.get(), start_ch);
 
