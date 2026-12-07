@@ -76,9 +76,9 @@ struct FpvRadiotapTx {
     uint16_t it_len      = 13;
     uint32_t it_present  = (1 << 15) | (1 << 19);
     uint16_t tx_flags    = 0x0008; // NOACK
-    uint8_t  mcs_known   = 0x07;   // BW | MCS | GI
-    uint8_t  mcs_flags   = 0x04;   // 20MHz | SGI
-    uint8_t  mcs_index   = 2;      // MCS 2 SGI (QPSK 3/4 - Standard FPV)
+    uint8_t  mcs_known   = 0x17;   // BW | MCS | GI | STBC
+    uint8_t  mcs_flags   = 0x24;   // 20MHz | SGI | STBC 1-stream (2 antennes)
+    uint8_t  mcs_index   = 2;      // MCS 2 SGI + STBC (Vidéo), MCS 1 SGI + STBC (Uplink)
 };
 
 struct FpvDownlinkFrame {
@@ -229,7 +229,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     auto* hdr  = reinterpret_cast<FpvDownlinkFrame*>(tx_buf.data() + sizeof(FpvRadiotapTx));
     uint8_t* payload_ptr = tx_buf.data() + sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame);
     *rtap = FpvRadiotapTx{};
-    rtap->mcs_index = 2; // MCS 2 SGI (Standard FPV)
+    rtap->mcs_index = 2; // MCS 2 SGI + STBC (2 antennes)
 
     const uint64_t t0 = now_us();
     uint64_t slot_ready_us = t0;
@@ -244,7 +244,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (Slot 100ms | MCS 2 SGI | 24 canaux 5G + 13 canaux 2.4G)\n";
+    std::cout << "[MASTER] Démarré (Slot 100ms | MCS 2 SGI + STBC | 24 canaux 5G + 13 canaux 2.4G)\n";
 
     while (g_running.load()) {
         uint64_t now = now_us();
@@ -287,7 +287,7 @@ void run_master(IRadio* radio, uint32_t seed) {
             if (target_ch != current_ch) {
                 radio->FastRetune(target_ch, true);
                 current_ch = target_ch;
-                slot_ready_us = now_us() + 6000;
+                slot_ready_us = now_us() + 5000;
             } else {
                 slot_ready_us = now_us() + 2000;
             }
@@ -297,7 +297,7 @@ void run_master(IRadio* radio, uint32_t seed) {
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
 
-        // Fenêtre Downlink : +6.0 ms après retune -> 88.0 ms
+        // Fenêtre Downlink : +5.0 ms après retune -> 88.0 ms
         if (now >= slot_ready_us && offset_us < 88000) {
             ssize_t n = recv(udp_fd, payload_ptr, MAX_UDP_PAYLOAD, 0);
             if (n > 0) {
@@ -419,12 +419,15 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 std::cout << "[SLAVE] Verrouillé sur " << (hdr->band_id == 1 ? "5GHz" : "2.4GHz")
                           << " (slot " << hdr->slot_index << ")\n";
             } else {
-                int64_t prev = master_t0_est.load();
-                int64_t diff = est_t0 - prev;
-                if (std::abs(diff) < 5000) {
-                    master_t0_est.store(prev + (diff / 8));
-                } else {
-                    master_t0_est.store(est_t0);
+                // Recale l'horloge uniquement sur les premiers paquets du slot (< 15 ms) pour éviter le jitter USB
+                if (hdr->slot_offset_us < 15000) {
+                    int64_t prev = master_t0_est.load();
+                    int64_t diff = est_t0 - prev;
+                    if (std::abs(diff) < 8000) {
+                        master_t0_est.store(prev + (diff / 4));
+                    } else {
+                        master_t0_est.store(est_t0);
+                    }
                 }
                 last_rx_slot.store(hdr->slot_index);
             }
@@ -469,7 +472,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
     auto* up_rtap = reinterpret_cast<FpvRadiotapTx*>(uplink_buf.data());
     auto* up_hdr  = reinterpret_cast<FpvUplinkFrame*>(uplink_buf.data() + sizeof(FpvRadiotapTx));
     *up_rtap = FpvRadiotapTx{};
-    up_rtap->mcs_index = 1; // MCS 1 SGI pour le lien de contrôle montant
+    up_rtap->mcs_index = 1; // MCS 1 SGI + STBC pour le lien de contrôle montant
 
     uint64_t last_slot = UINT64_MAX;
     uint32_t active_mask = 0xFFFFFFFF;
@@ -487,7 +490,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
         uint64_t now = now_us();
 
         if (locked.load()) {
-            int64_t synced_elapsed = static_cast<int64_t>(now) - master_t0_est.load() - 2500;
+            int64_t synced_elapsed = static_cast<int64_t>(now) - master_t0_est.load();
             if (synced_elapsed < 0) synced_elapsed = 0;
             uint64_t slot = static_cast<uint64_t>(synced_elapsed) / SLOT_DURATION_US;
             uint32_t offset_us = static_cast<uint32_t>(synced_elapsed % SLOT_DURATION_US);
