@@ -1,9 +1,20 @@
 /*
 g++ -std=c++20 -O2 fpv_fhss.cpp -I../devourer/src ../devourer/build/libdevourer.a $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fpv_fhss
 
-./fpv_fhss master 
 
 ./fpv_fhss slave 
+
+gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
+  rtph265depay ! h265parse ! avdec_h265 ! \
+  videoconvert ! autovideosink sync=false
+
+./fpv_fhss master 
+
+gst-launch-1.0 videotestsrc is-live=true ! \
+  video/x-raw,width=1280,height=720,framerate=60/1 ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=4000 key-int-max=30 ! \
+  rtph265pay config-interval=1 mtu=1350 pt=96 ! \
+  udpsink host=127.0.0.1 port=5600
 
 
 */
