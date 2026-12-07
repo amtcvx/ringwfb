@@ -287,8 +287,8 @@ void run_master(IRadio* radio, uint32_t seed) {
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
 
-        // Fenêtre Downlink : 2.5 ms -> 19.5 ms
-        if (offset_us >= 2500 && offset_us < 19500) {
+        // Fenêtre Downlink : 4.0 ms -> 19.5 ms (garantit que le Slave a fini son FastRetune)
+        if (offset_us >= 4000 && offset_us < 19500) {
             ssize_t n = recv(udp_fd, payload_ptr, MAX_UDP_PAYLOAD, 0);
             if (n > 0) {
                 *hdr = FpvDownlinkFrame{};
@@ -302,13 +302,25 @@ void run_master(IRadio* radio, uint32_t seed) {
                 hdr->echo_apply_slot = echo_apply_slot.load();
                 hdr->pkt_seq         = video_pkt_seq++;
                 hdr->payload_len     = static_cast<uint16_t>(n);
-                radio->send_packet(tx_buf.data(), sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + static_cast<size_t>(n));
+
+                size_t frame_len = sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + static_cast<size_t>(n);
+                radio->send_packet(tx_buf.data(), frame_len);
+
+                // Duplication sans latence des petits paquets RTP (VPS/SPS/PPS < 250 octets)
+                if (n < 250) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(120));
+                    hdr->seq_ctrl = (seq_num++ << 4);
+                    radio->send_packet(tx_buf.data(), frame_len);
+                }
 
                 tx_bytes_sec += static_cast<uint64_t>(n);
                 tx_pkts_sec++;
+
+                // Micro-pacing USB de 120 µs pour éviter toute saturation du FIFO TX RTL8812AU
+                std::this_thread::sleep_for(std::chrono::microseconds(120));
             } else {
-                uint32_t bucket = offset_us / 5000;
-                if (bucket != last_beacon_bucket && offset_us >= 3500 && offset_us < 18500) {
+                uint32_t bucket = offset_us / 4500;
+                if (bucket != last_beacon_bucket && offset_us >= 4500 && offset_us < 18500) {
                     *hdr = FpvDownlinkFrame{};
                     hdr->seq_ctrl        = (seq_num++ << 4);
                     hdr->band_id         = active_band;
@@ -322,10 +334,10 @@ void run_master(IRadio* radio, uint32_t seed) {
                     radio->send_packet(tx_buf.data(), sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame));
                     last_beacon_bucket = bucket;
                 }
-                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
         } else {
-            std::this_thread::sleep_for(std::chrono::microseconds(250));
+            std::this_thread::sleep_for(std::chrono::microseconds(150));
         }
 
         if (now - last_hb_us >= 1000000) {
