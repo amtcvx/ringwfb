@@ -4,17 +4,12 @@ g++ -std=c++20 -O2 fpv_fhss.cpp -I../devourer/src ../devourer/build/libdevourer.
 
 ./fpv_fhss slave 
 
-gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
-  rtph265depay ! h265parse ! avdec_h265 output-corrupt=true ! \
-  videoconvert ! autovideosink sync=false
+gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! rtpjitterbuffer latency=15 drop-on-latency=true ! rtph265depay ! h265parse ! avdec_h265 output-corrupt=true ! videoconvert ! autovideosink sync=false
+
 
 ./fpv_fhss master 
 
-gst-launch-1.0 videotestsrc is-live=true ! \
-  video/x-raw,width=1280,height=720,framerate=60/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=4000 key-int-max=30 option-string="intra-refresh=1:repeat-headers=1:slices=4" ! \
-  rtph265pay config-interval=1 mtu=1350 pt=96 ! \
-  udpsink host=127.0.0.1 port=5600
+gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,width=1280,height=720,framerate=60/1 ! x265enc tune=zerolatency speed-preset=ultrafast bitrate=3500 key-int-max=30 option-string="intra-refresh=1:repeat-headers=1" ! rtph265pay config-interval=1 mtu=1350 pt=96 ! udpsink host=127.0.0.1 port=5600
 
 
 */
@@ -45,14 +40,13 @@ gst-launch-1.0 videotestsrc is-live=true ! \
 
 constexpr uint16_t TARGET_VID            = 0x0b05;
 constexpr uint16_t TARGET_PID            = 0x17d2;
-constexpr uint64_t SLOT_DURATION_US      = 25000; // 25 ms par slot (absorbe les sauts 5.18 <-> 5.8 GHz)
+constexpr uint64_t SLOT_DURATION_US      = 25000; // 25 ms par slot
 constexpr uint64_t MASTER_ROLLBACK_SLOTS = 30;
 constexpr uint64_t SLAVE_ROLLBACK_SLOTS  = 15;
 constexpr uint16_t UDP_VIDEO_PORT        = 5600;
 constexpr size_t   MAX_UDP_PAYLOAD       = 1400;
 constexpr float    MIN_SAFE_SNR_DB       = 11.0f;
 
-// Tous les canaux 20 MHz 2.4 GHz (1..13) et 5 GHz (36..165)
 const std::vector<uint8_t> CHANNELS_2G = {
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13
 };
@@ -92,7 +86,7 @@ struct FpvDownlinkFrame {
     uint8_t  band_id         = 1;      // 0 = 2.4 GHz, 1 = 5 GHz
     uint32_t slot_index      = 0;
     uint16_t slot_offset_us  = 0;
-    uint32_t active_mask     = 0xFFFFFFFF; // 32 bits pour couvrir jusqu'à 24 canaux 5 GHz
+    uint32_t active_mask     = 0xFFFFFFFF;
     uint32_t echo_mask       = 0xFFFFFFFF;
     uint8_t  echo_band       = 1;
     uint32_t echo_apply_slot = 0;
@@ -165,7 +159,6 @@ std::vector<uint8_t> apply_channel_mask(const std::vector<uint8_t>& base_table,
     return out;
 }
 
-// Pré-chauffe les caches RF des deux bandes (2.4 GHz et 5 GHz) au démarrage
 void warmup_all_bands(IRadio* radio, uint8_t restore_ch) {
     for (uint8_t ch : CHANNELS_2G) {
         radio->FastRetune(ch, true);
@@ -179,11 +172,14 @@ void run_master(IRadio* radio, uint32_t seed) {
     const auto table_2g = build_base_hop_table(CHANNELS_2G, seed);
     const auto table_5g = build_base_hop_table(CHANNELS_5G, seed);
 
-    uint8_t active_band = 1; // Démarre en 5 GHz (band_id = 1)
+    uint8_t active_band = 1;
     auto active_hop_table = table_5g;
 
     int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (udp_fd < 0) return;
+    int buf_sz = 1024 * 1024;
+    setsockopt(udp_fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+    setsockopt(udp_fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
     fcntl(udp_fd, F_SETFL, fcntl(udp_fd, F_GETFL, 0) | O_NONBLOCK);
 
     sockaddr_in addr{};
@@ -263,7 +259,6 @@ void run_master(IRadio* radio, uint32_t seed) {
                 echo_apply_slot.store(0);
             }
 
-            // Watchdog : repli sur 5 GHz complet si aucune nouvelle du sol depuis 30 slots
             if ((active_band != 1 || active_mask != 0xFFFFFFFF) &&
                 (slot - last_uplink_slot.load() > MASTER_ROLLBACK_SLOTS)) {
                 active_band = 1;
@@ -290,7 +285,8 @@ void run_master(IRadio* radio, uint32_t seed) {
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
 
-        if (offset_us >= 2500 && offset_us < 18000) {
+        // Fenêtre Downlink : 3.5 ms -> 18.5 ms (laisse 3.5 ms au Slave pour verrouiller le canal)
+        if (offset_us >= 3500 && offset_us < 18500) {
             ssize_t n = recv(udp_fd, payload_ptr, MAX_UDP_PAYLOAD, 0);
             if (n > 0) {
                 *hdr = FpvDownlinkFrame{};
@@ -307,9 +303,12 @@ void run_master(IRadio* radio, uint32_t seed) {
 
                 tx_bytes_sec += static_cast<uint64_t>(n);
                 tx_pkts_sec++;
+
+                // Pacing USB : évite la saturation du FIFO TX lors des rafales post-saut
+                std::this_thread::sleep_for(std::chrono::microseconds(150));
             } else {
-                uint32_t bucket = offset_us / 4500;
-                if (bucket != last_beacon_bucket && offset_us >= 2500 && offset_us < 17000) {
+                uint32_t bucket = offset_us / 5000;
+                if (bucket != last_beacon_bucket && offset_us >= 4000 && offset_us < 17500) {
                     *hdr = FpvDownlinkFrame{};
                     hdr->seq_ctrl        = (seq_num++ << 4);
                     hdr->band_id         = active_band;
@@ -352,12 +351,15 @@ void run_slave(IRadio* radio, uint32_t seed) {
     uint8_t active_band = 1;
     auto active_hop_table = table_5g;
 
-    // Liste unifiée pour le balayage d'acquisition initial (5 GHz + 2,4 GHz)
     std::vector<uint8_t> scan_list = CHANNELS_5G;
     scan_list.insert(scan_list.end(), CHANNELS_2G.begin(), CHANNELS_2G.end());
 
     int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (udp_fd < 0) return;
+    int buf_sz = 1024 * 1024;
+    setsockopt(udp_fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+    setsockopt(udp_fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+
     sockaddr_in gs_addr{};
     gs_addr.sin_family = AF_INET;
     gs_addr.sin_port = htons(UDP_VIDEO_PORT);
@@ -545,8 +547,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 uplink_sent_this_slot = false;
             }
 
-            // Fenêtre Uplink TDD : 19.0 ms -> 21.5 ms
-            if (offset_us >= 19000 && offset_us <= 21500 && !uplink_sent_this_slot) {
+            if (offset_us >= 19500 && offset_us <= 22000 && !uplink_sent_this_slot) {
                 const auto& band_chs = get_band_channels(active_band);
                 uint32_t new_mask = 0;
                 size_t active_cnt = 0;
@@ -558,7 +559,6 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 }
 
                 uint8_t next_band = active_band;
-                // Si moins de 3 canaux sains restent sur la bande courante -> bascule auto vers l'autre bande !
                 if (active_cnt < 3) {
                     next_band = (active_band == 1) ? 0 : 1;
                     new_mask = 0xFFFFFFFF;
@@ -567,7 +567,6 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 if ((new_mask != active_mask || next_band != active_band) && pending_apply_slot == 0) {
                     pending_mask = new_mask;
                     pending_band = next_band;
-                    // Délai de 15 slots (~375 ms) lors d'un changement de bande pour absorber la cal IQK (275 ms)
                     uint32_t lead = (next_band != active_band) ? 15 : 10;
                     pending_apply_slot = static_cast<uint32_t>(slot + lead);
                 }
@@ -668,7 +667,6 @@ int main(int argc, char* argv[]) {
     radio->InitWrite(cfg);
     radio->SetCcaMode(true);
 
-    // Pré-chauffage complet des 37 canaux (13 en 2.4 GHz + 24 en 5 GHz)
     warmup_all_bands(radio.get(), start_ch);
 
     if (is_master) {
