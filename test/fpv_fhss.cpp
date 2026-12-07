@@ -4,12 +4,19 @@ g++ -std=c++20 -O2 fpv_fhss.cpp -I../devourer/src ../devourer/build/libdevourer.
 
 ./fpv_fhss slave 
 
-gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! rtpjitterbuffer latency=25 drop-on-latency=true ! rtph265depay ! h265parse ! avdec_h265 ! videoconvert ! autovideosink sync=false
+gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
+  rtpjitterbuffer latency=30 drop-on-latency=true ! \
+  rtph265depay ! h265parse ! avdec_h265 ! \
+  videoconvert ! autovideosink sync=false
 
 
 ./fpv_fhss master 
 
-gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,width=1280,height=720,framerate=60/1 ! x265enc tune=zerolatency speed-preset=ultrafast bitrate=3000 key-int-max=15 option-string="bframes=0:repeat-headers=1:vbv-maxrate=3000:vbv-bufsize=600" ! rtph265pay config-interval=1 mtu=1300 pt=96 ! udpsink host=127.0.0.1 port=5600
+gst-launch-1.0 videotestsrc is-live=true ! \
+  video/x-raw,width=1280,height=720,framerate=60/1 ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2200 key-int-max=10 option-string="bframes=0:repeat-headers=1:vbv-maxrate=2200:vbv-bufsize=300" ! \
+  rtph265pay config-interval=1 mtu=1300 pt=96 ! \
+  udpsink host=127.0.0.1 port=5600
 
 
 */
@@ -36,13 +43,14 @@ gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,width=1280,height=720,fra
 #include "WiFiDriver.h"
 #include "IRadio.h"
 #include "RxPacket.h"
+#include "DeviceConfig.h"
 #include "logger.h"
 
 constexpr uint16_t TARGET_VID            = 0x0b05;
 constexpr uint16_t TARGET_PID            = 0x17d2;
-constexpr uint64_t SLOT_DURATION_US = 50000; // 50 ms par slot (20 sauts/sec)
-constexpr uint64_t MASTER_ROLLBACK_SLOTS = 30;
-constexpr uint64_t SLAVE_ROLLBACK_SLOTS  = 15;
+constexpr uint64_t SLOT_DURATION_US      = 50000; // 50 ms par slot (20 sauts/sec)
+constexpr uint64_t MASTER_ROLLBACK_SLOTS = 20;
+constexpr uint64_t SLAVE_ROLLBACK_SLOTS  = 10;
 constexpr uint16_t UDP_VIDEO_PORT        = 5600;
 constexpr size_t   MAX_UDP_PAYLOAD       = 1400;
 constexpr float    MIN_SAFE_SNR_DB       = 11.0f;
@@ -90,7 +98,7 @@ struct FpvDownlinkFrame {
     uint32_t echo_mask       = 0xFFFFFFFF;
     uint8_t  echo_band       = 1;
     uint32_t echo_apply_slot = 0;
-    uint32_t pkt_seq         = 0;      // Séquence vidéo continue pour calcul des pertes
+    uint32_t pkt_seq         = 0;
     uint16_t payload_len     = 0;
 };
 
@@ -218,8 +226,7 @@ void run_master(IRadio* radio, uint32_t seed) {
         });
     });
 
-    // Préparation du pool Batch TX (8 trames par transfert USB bulk-OUT)
-    constexpr size_t BATCH_SIZE = 8;
+    constexpr size_t BATCH_SIZE = 4;
     constexpr size_t MAX_FRAME_BYTES = sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + MAX_UDP_PAYLOAD;
     std::vector<std::vector<uint8_t>> batch_bufs(BATCH_SIZE, std::vector<uint8_t>(MAX_FRAME_BYTES));
     std::array<TxPacketView, BATCH_SIZE> batch_views{};
@@ -242,7 +249,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (Batch TX x8 | MCS 3 SGI + STBC | 24 canaux 5G + 13 canaux 2.4G)\n";
+    std::cout << "[MASTER] Démarré (Slot 50ms | Batch TX x4 | MCS 3 SGI + STBC)\n";
 
     while (g_running.load()) {
         uint64_t now = now_us();
@@ -292,7 +299,8 @@ void run_master(IRadio* radio, uint32_t seed) {
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
 
-	if (offset_us >= 5000 && offset_us < 43000) {
+        // Fenêtre Downlink : 5.0 ms -> 43.0 ms (38 ms continus par slot de 50 ms)
+        if (offset_us >= 5000 && offset_us < 43000) {
             size_t batch_count = 0;
 
             while (batch_count < BATCH_SIZE) {
@@ -322,7 +330,6 @@ void run_master(IRadio* radio, uint32_t seed) {
                 tx_bytes_sec += static_cast<uint64_t>(n);
                 tx_pkts_sec++;
 
-                // Duplication dans le même batch pour les petits en-têtes RTP (< 250 octets)
                 if (n < 250 && batch_count < BATCH_SIZE) {
                     std::memcpy(batch_bufs[batch_count].data(), buf, total_len);
                     auto* h_dup = reinterpret_cast<FpvDownlinkFrame*>(batch_bufs[batch_count].data() + sizeof(FpvRadiotapTx));
@@ -334,9 +341,10 @@ void run_master(IRadio* radio, uint32_t seed) {
 
             if (batch_count > 0) {
                 radio->send_packets(batch_views.data(), batch_count);
+                std::this_thread::sleep_for(std::chrono::microseconds(350));
             } else {
-                uint32_t bucket = offset_us / 4500;
-                if (bucket != last_beacon_bucket && offset_us >= 4000 && offset_us < 18500) {
+                uint32_t bucket = offset_us / 10000;
+                if (bucket != last_beacon_bucket && offset_us >= 6000 && offset_us < 41000) {
                     uint8_t* buf = batch_bufs[0].data();
                     auto* h = reinterpret_cast<FpvDownlinkFrame*>(buf + sizeof(FpvRadiotapTx));
                     *h = FpvDownlinkFrame{};
@@ -516,7 +524,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                         uint32_t ok_cnt = st.rx_ok.exchange(0);
 
                         if (ok_cnt == 0 || eff_snr < MIN_SAFE_SNR_DB) {
-                            st.ban_until_slot = slot + 200;
+                            st.ban_until_slot = slot + 120;
                             st.snr_a_x100.store(static_cast<int32_t>((MIN_SAFE_SNR_DB + 2.0f) * 100));
                             st.snr_b_x100.store(static_cast<int32_t>((MIN_SAFE_SNR_DB + 2.0f) * 100));
                         }
@@ -564,7 +572,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                     active_hop_table = apply_channel_mask(base_tbl, get_band_channels(active_band), active_mask);
                 }
 
-                if (slot > last_rx_slot.load() + 25) {
+                if (slot > last_rx_slot.load() + 15) {
                     locked.store(false);
                     active_band = 1;
                     active_mask = 0xFFFFFFFF;
@@ -588,6 +596,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 uplink_sent_this_slot = false;
             }
 
+            // Fenêtre Uplink TDD : 44.0 ms -> 47.0 ms
             if (offset_us >= 44000 && offset_us <= 47000 && !uplink_sent_this_slot) {
                 const auto& band_chs = get_band_channels(active_band);
                 uint32_t new_mask = 0;
@@ -608,7 +617,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 if ((new_mask != active_mask || next_band != active_band) && pending_apply_slot == 0) {
                     pending_mask = new_mask;
                     pending_band = next_band;
-                    uint32_t lead = (next_band != active_band) ? 15 : 10;
+                    uint32_t lead = (next_band != active_band) ? 10 : 6;
                     pending_apply_slot = static_cast<uint32_t>(slot + lead);
                 }
 
@@ -622,7 +631,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 uplink_sent_this_slot = true;
             }
         } else {
-            uint64_t dwell_us = (scan_idx == 0) ? (SLOT_DURATION_US * 4) : (SLOT_DURATION_US * 2);
+            uint64_t dwell_us = (scan_idx == 0) ? (SLOT_DURATION_US * 3) : (SLOT_DURATION_US * 2);
             if (now - last_scan_us > dwell_us) {
                 scan_idx = (scan_idx + 1) % scan_list.size();
                 uint8_t next_scan = scan_list[scan_idx];
@@ -694,8 +703,12 @@ int main(int argc, char* argv[]) {
     logger->set_level(Logger::Level::Warn);
     logger->events().configure(nullptr);
 
+    // Activation de l'agrégation USB TX (bulk-OUT packing)
+    devourer::DeviceConfig dev_cfg{};
+    dev_cfg.tx.usb_agg_max = 8;
+
     WiFiDriver driver(logger);
-    auto radio = driver.CreateRadio(handle, ctx);
+    auto radio = driver.CreateRadio(handle, ctx, nullptr, dev_cfg);
     if (!radio) {
         std::cerr << "[ERREUR] CreateRadio a échoué.\n";
         libusb_release_interface(handle, 0);
