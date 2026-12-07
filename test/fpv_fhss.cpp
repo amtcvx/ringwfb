@@ -97,6 +97,7 @@ struct FpvDownlinkFrame {
     uint8_t  echo_band       = 1;
     uint32_t echo_apply_slot = 0;
     uint32_t pkt_seq         = 0;
+    uint8_t  end_of_slot     = 0;      // 1 = Dernier paquet du slot, le Slave peut basculer
     uint16_t payload_len     = 0;
 };
 
@@ -123,7 +124,6 @@ struct AtomicChannelStats {
     uint32_t slots_used     = 0;
     uint64_t ban_until_slot = 0;
 };
-
 inline uint64_t now_us() {
     using namespace std::chrono;
     return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
@@ -176,7 +176,6 @@ void warmup_all_bands(IRadio* radio, uint8_t restore_ch) {
     }
     radio->FastRetune(restore_ch, true);
 }
-
 void run_master(IRadio* radio, uint32_t seed) {
     const auto table_2g = build_base_hop_table(CHANNELS_2G, seed);
     const auto table_5g = build_base_hop_table(CHANNELS_5G, seed);
@@ -241,12 +240,13 @@ void run_master(IRadio* radio, uint32_t seed) {
     uint16_t seq_num = 0;
     uint32_t video_pkt_seq = 0;
     uint32_t last_beacon_bucket = 99;
+    bool eos_sent_this_slot = false;
 
     uint64_t last_hb_us = t0;
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (Slot 50ms | CCA ON | MCS 3 SGI + STBC)\n";
+    std::cout << "[MASTER] Démarré (Slot 50ms | Saut piloté EOS | MCS 3 SGI + STBC)\n";
 
     while (g_running.load()) {
         uint64_t now = now_us();
@@ -295,6 +295,7 @@ void run_master(IRadio* radio, uint32_t seed) {
             }
             last_slot = slot;
             last_beacon_bucket = 99;
+            eos_sent_this_slot = false;
             now = now_us();
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
@@ -314,12 +315,12 @@ void run_master(IRadio* radio, uint32_t seed) {
                 hdr->echo_band       = echo_band.load();
                 hdr->echo_apply_slot = echo_apply_slot.load();
                 hdr->pkt_seq         = cur_seq;
+                hdr->end_of_slot     = 0;
                 hdr->payload_len     = static_cast<uint16_t>(n);
 
                 size_t total_len = sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + static_cast<size_t>(n);
                 radio->send_packet(tx_buf.data(), total_len);
 
-                // Répétition radio des petits en-têtes H.265 (< 350 octets) avec même pkt_seq (dédupliqué côté Slave)
                 if (n < 350) {
                     std::this_thread::sleep_for(std::chrono::microseconds(250));
                     hdr->seq_ctrl = (seq_num++ << 4);
@@ -341,12 +342,28 @@ void run_master(IRadio* radio, uint32_t seed) {
                     hdr->echo_mask       = echo_mask.load();
                     hdr->echo_band       = echo_band.load();
                     hdr->echo_apply_slot = echo_apply_slot.load();
+                    hdr->end_of_slot     = 0;
                     hdr->payload_len     = 0;
                     radio->send_packet(tx_buf.data(), sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame));
                     last_beacon_bucket = bucket;
                 }
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
+        } else if (offset_us >= 43500 && offset_us < 44800 && !eos_sent_this_slot) {
+            // Signal de fin de slot (EOS) : ordonne au Slave de basculer sur le canal suivant
+            *hdr = FpvDownlinkFrame{};
+            hdr->seq_ctrl        = (seq_num++ << 4);
+            hdr->band_id         = active_band;
+            hdr->slot_index      = static_cast<uint32_t>(slot);
+            hdr->slot_offset_us  = static_cast<uint16_t>(offset_us);
+            hdr->active_mask     = active_mask;
+            hdr->echo_mask       = echo_mask.load();
+            hdr->echo_band       = echo_band.load();
+            hdr->echo_apply_slot = echo_apply_slot.load();
+            hdr->end_of_slot     = 1;
+            hdr->payload_len     = 0;
+            radio->send_packet(tx_buf.data(), sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame));
+            eos_sent_this_slot = true;
         } else {
             std::this_thread::sleep_for(std::chrono::microseconds(150));
         }
@@ -367,7 +384,6 @@ void run_master(IRadio* radio, uint32_t seed) {
     rx_thread.join();
     close(udp_fd);
 }
-
 void run_slave(IRadio* radio, uint32_t seed) {
     const auto table_2g = build_base_hop_table(CHANNELS_2G, seed);
     const auto table_5g = build_base_hop_table(CHANNELS_5G, seed);
@@ -394,6 +410,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
     std::atomic<bool> locked{false};
     std::atomic<int64_t> master_t0_est{0};
     std::atomic<uint64_t> last_rx_slot{0};
+    std::atomic<uint64_t> eos_next_slot{0};
     std::atomic<uint8_t> current_ch{scan_list[0]};
     std::atomic<uint8_t> master_active_band{1};
     std::atomic<uint32_t> master_active_mask{0xFFFFFFFF};
@@ -429,7 +446,6 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 std::cout << "[SLAVE] Verrouillé sur " << (hdr->band_id == 1 ? "5GHz" : "2.4GHz")
                           << " (slot " << hdr->slot_index << ")\n";
             } else {
-                // Filtre asymétrique : suit les arrivées rapides (faible latence USB), ignore les pics de retard USB
                 int64_t prev = master_t0_est.load();
                 int64_t diff = est_t0 - prev;
                 if (diff < 0 && diff > -10000) {
@@ -438,6 +454,10 @@ void run_slave(IRadio* radio, uint32_t seed) {
                     master_t0_est.store(prev + (diff / 32));
                 }
                 last_rx_slot.store(hdr->slot_index);
+            }
+
+            if (hdr->end_of_slot == 1) {
+                eos_next_slot.store(static_cast<uint64_t>(hdr->slot_index) + 1);
             }
 
             master_active_band.store(hdr->band_id);
@@ -476,14 +496,13 @@ void run_slave(IRadio* radio, uint32_t seed) {
             }
         });
     });
-
     std::vector<uint8_t> uplink_buf(sizeof(FpvRadiotapTx) + sizeof(FpvUplinkFrame));
     auto* up_rtap = reinterpret_cast<FpvRadiotapTx*>(uplink_buf.data());
     auto* up_hdr  = reinterpret_cast<FpvUplinkFrame*>(uplink_buf.data() + sizeof(FpvRadiotapTx));
     *up_rtap = FpvRadiotapTx{};
     up_rtap->mcs_index = 1; // MCS 1 SGI + STBC
 
-    uint64_t last_slot = UINT64_MAX;
+    uint64_t tuned_slot = UINT64_MAX;
     uint32_t active_mask = 0xFFFFFFFF;
     uint32_t pending_mask = 0xFFFFFFFF;
     uint8_t  pending_band = 1;
@@ -501,11 +520,29 @@ void run_slave(IRadio* radio, uint32_t seed) {
         if (locked.load()) {
             int64_t synced_elapsed = static_cast<int64_t>(now) - master_t0_est.load();
             if (synced_elapsed < 0) synced_elapsed = 0;
-            uint64_t slot = static_cast<uint64_t>(synced_elapsed) / SLOT_DURATION_US;
-            uint32_t offset_us = static_cast<uint32_t>(synced_elapsed % SLOT_DURATION_US);
+            uint64_t clock_slot = static_cast<uint64_t>(synced_elapsed) / SLOT_DURATION_US;
+            uint32_t offset_us  = static_cast<uint32_t>(synced_elapsed % SLOT_DURATION_US);
 
-            if (slot != last_slot) {
-                if (last_slot != UINT64_MAX) {
+            // Détermine le slot cible :
+            // - Au démarrage : clock_slot
+            // - Ensuite : bascule immédiatement dès réception du signal EOS (eos_next_slot)
+            //   ou par secours à 47.5 ms (2.5 ms avant la fin du slot) si EOS a été manqué.
+            uint64_t target_slot = clock_slot;
+            if (tuned_slot != UINT64_MAX) {
+                uint64_t eos = eos_next_slot.load();
+                if (eos > tuned_slot) {
+                    target_slot = eos;
+                } else if (clock_slot > tuned_slot) {
+                    target_slot = clock_slot;
+                } else if (offset_us >= 47500) {
+                    target_slot = clock_slot + 1;
+                } else {
+                    target_slot = tuned_slot;
+                }
+            }
+
+            if (target_slot != tuned_slot) {
+                if (tuned_slot != UINT64_MAX) {
                     auto& st = afh_stats[current_ch.load()];
                     st.slots_used++;
                     if (st.slots_used >= 8) {
@@ -515,7 +552,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                         uint32_t ok_cnt = st.rx_ok.exchange(0);
 
                         if (ok_cnt == 0 || eff_snr < MIN_SAFE_SNR_DB) {
-                            st.ban_until_slot = slot + 120;
+                            st.ban_until_slot = target_slot + 120;
                             st.snr_a_x100.store(static_cast<int32_t>((MIN_SAFE_SNR_DB + 2.0f) * 100));
                             st.snr_b_x100.store(static_cast<int32_t>((MIN_SAFE_SNR_DB + 2.0f) * 100));
                         }
@@ -530,11 +567,11 @@ void run_slave(IRadio* radio, uint32_t seed) {
                                   rx_echo_apply_slot.load() == pending_apply_slot);
 
                 if (pending_apply_slot != 0) {
-                    if (slot == pending_apply_slot - 1 && !confirmed) {
+                    if (target_slot == pending_apply_slot - 1 && !confirmed) {
                         pending_apply_slot = 0;
                         pending_mask = active_mask;
                         pending_band = active_band;
-                    } else if (slot >= pending_apply_slot && confirmed) {
+                    } else if (target_slot >= pending_apply_slot && confirmed) {
                         active_mask = pending_mask;
                         active_band = pending_band;
                         pending_apply_slot = 0;
@@ -551,7 +588,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 }
 
                 if ((active_band != 1 || active_mask != 0xFFFFFFFF) &&
-                    (slot - last_rx_slot.load() > SLAVE_ROLLBACK_SLOTS)) {
+                    (target_slot - last_rx_slot.load() > SLAVE_ROLLBACK_SLOTS)) {
                     active_band = 1;
                     active_mask = 0xFFFFFFFF;
                     pending_apply_slot = 0;
@@ -563,13 +600,14 @@ void run_slave(IRadio* radio, uint32_t seed) {
                     active_hop_table = apply_channel_mask(base_tbl, get_band_channels(active_band), active_mask);
                 }
 
-                if (slot > last_rx_slot.load() + 15) {
+                if (target_slot > last_rx_slot.load() + 15) {
                     locked.store(false);
                     active_band = 1;
                     active_mask = 0xFFFFFFFF;
                     active_hop_table = table_5g;
                     scan_idx = 0;
-                    last_slot = UINT64_MAX;
+                    tuned_slot = UINT64_MAX;
+                    eos_next_slot.store(0);
                     has_video_seq = false;
                     radio->FastRetune(scan_list[0], true);
                     current_ch.store(scan_list[0]);
@@ -577,22 +615,23 @@ void run_slave(IRadio* radio, uint32_t seed) {
                     continue;
                 }
 
-                uint8_t target_ch = active_hop_table[slot % active_hop_table.size()];
+                uint8_t target_ch = active_hop_table[target_slot % active_hop_table.size()];
                 if (target_ch != current_ch.load()) {
                     radio->FastRetune(target_ch, true);
                     current_ch.store(target_ch);
                 }
 
-                last_slot = slot;
+                tuned_slot = target_slot;
                 uplink_sent_this_slot = false;
             }
 
-            if ((slot % 4 == 0) && offset_us >= 45000 && offset_us <= 48000 && !uplink_sent_this_slot) {
+            // Uplink TDD pendant la garde silencieuse avant le saut (45.0 -> 47.0 ms, 1 slot sur 4)
+            if ((clock_slot % 4 == 0) && offset_us >= 45000 && offset_us <= 47000 && !uplink_sent_this_slot) {
                 const auto& band_chs = get_band_channels(active_band);
                 uint32_t new_mask = 0;
                 size_t active_cnt = 0;
                 for (size_t i = 0; i < band_chs.size() && i < 32; ++i) {
-                    if (slot >= afh_stats[band_chs[i]].ban_until_slot) {
+                    if (clock_slot >= afh_stats[band_chs[i]].ban_until_slot) {
                         new_mask |= (1u << i);
                         active_cnt++;
                     }
@@ -608,12 +647,12 @@ void run_slave(IRadio* radio, uint32_t seed) {
                     pending_mask = new_mask;
                     pending_band = next_band;
                     uint32_t lead = (next_band != active_band) ? 10 : 6;
-                    pending_apply_slot = static_cast<uint32_t>(slot + lead);
+                    pending_apply_slot = static_cast<uint32_t>(clock_slot + lead);
                 }
 
                 *up_hdr = FpvUplinkFrame{};
                 up_hdr->target_band   = (pending_apply_slot != 0) ? pending_band : active_band;
-                up_hdr->slot_index    = static_cast<uint32_t>(slot);
+                up_hdr->slot_index    = static_cast<uint32_t>(clock_slot);
                 up_hdr->channel_mask  = (pending_apply_slot != 0) ? pending_mask : active_mask;
                 up_hdr->apply_at_slot = pending_apply_slot;
 
@@ -659,7 +698,6 @@ void run_slave(IRadio* radio, uint32_t seed) {
     rx_thread.join();
     close(udp_fd);
 }
-
 int main(int argc, char* argv[]) {
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
@@ -709,7 +747,7 @@ int main(int argc, char* argv[]) {
 
     SelectedChannel cfg{start_ch, 0, CHANNEL_WIDTH_20};
     radio->InitWrite(cfg);
-    radio->SetCcaMode(true); // Indispensable pour l'AGC et le préambule PHY RTL8812AU
+    radio->SetCcaMode(true);
 
     warmup_all_bands(radio.get(), start_ch);
 
@@ -727,5 +765,4 @@ int main(int argc, char* argv[]) {
     libusb_exit(ctx);
     return 0;
 }
-
 
