@@ -58,8 +58,8 @@ constexpr uint64_t SLOT_DURATION_US       = 50000;  // 50 ms par slot
 constexpr uint64_t RETUNE_GUARD_US        = 7500;   // 7,5 ms de stabilisation PLL RTL8812AU
 constexpr uint64_t SAME_CH_GUARD_US       = 1500;   // 1,5 ms si même canal
 constexpr uint32_t DOWNLINK_END_US        = 42000;  // Fin fenêtre vidéo à 42,0 ms
-constexpr uint32_t EOS_START_US           = 42500;  // Fenêtre EOS : 42,5 -> 44,0 ms
-constexpr uint32_t EOS_END_US             = 44000;
+constexpr uint32_t EOS_START_US           = 42500;  // Fenêtre Double EOS : 42,5 -> 44,2 ms
+constexpr uint32_t EOS_END_US             = 44200;
 constexpr uint32_t UPLINK_START_US        = 44800;  // Fenêtre Uplink : 44,8 -> 47,8 ms
 constexpr uint32_t UPLINK_END_US          = 47800;
 
@@ -311,7 +311,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (Slot 50ms / 20Hz | Garde 7.5ms + Duplication I-Frame | MCS 3 SGI + STBC)\n";
+    std::cout << "[MASTER] Démarré (Slot 50ms / 20Hz | CCA OFF + Double EOS + Duplication I-Frame | MCS 3 SGI + STBC)\n";
     while (g_running.load()) {
         uint64_t now = now_us();
         uint64_t elapsed = now - t0;
@@ -419,18 +419,24 @@ void run_master(IRadio* radio, uint32_t seed) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
         } else if (offset_us >= EOS_START_US && offset_us < EOS_END_US && !eos_sent_this_slot) {
-            *hdr = FpvDownlinkFrame{};
-            hdr->seq_ctrl        = (seq_num++ << 4);
-            hdr->band_id         = active_band;
-            hdr->slot_index      = static_cast<uint32_t>(slot);
-            hdr->slot_offset_us  = static_cast<uint16_t>(offset_us);
-            hdr->active_mask     = active_mask;
-            hdr->echo_mask       = echo_mask.load();
-            hdr->echo_band       = echo_band.load();
-            hdr->echo_apply_slot = echo_apply_slot.load();
-            hdr->end_of_slot     = 1;
-            hdr->payload_len     = 0;
-            radio->send_packet(tx_buf.data(), sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame));
+            for (int rep = 0; rep < 2; ++rep) {
+                uint32_t cur_off = static_cast<uint32_t>((now_us() - t0) % SLOT_DURATION_US);
+                *hdr = FpvDownlinkFrame{};
+                hdr->seq_ctrl        = (seq_num++ << 4);
+                hdr->band_id         = active_band;
+                hdr->slot_index      = static_cast<uint32_t>(slot);
+                hdr->slot_offset_us  = static_cast<uint16_t>(cur_off);
+                hdr->active_mask     = active_mask;
+                hdr->echo_mask       = echo_mask.load();
+                hdr->echo_band       = echo_band.load();
+                hdr->echo_apply_slot = echo_apply_slot.load();
+                hdr->end_of_slot     = 1;
+                hdr->payload_len     = 0;
+                radio->send_packet(tx_buf.data(), sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame));
+                if (rep == 0) {
+                    precise_sleep_until(now_us() + 500);
+                }
+            }
             eos_sent_this_slot = true;
         } else {
             std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -850,7 +856,7 @@ int main(int argc, char* argv[]) {
 
     SelectedChannel cfg{start_ch, 0, CHANNEL_WIDTH_20};
     radio->InitWrite(cfg);
-    radio->SetCcaMode(true);
+    radio->SetCcaMode(false); // CCA désactivé pour émission FPV immédiate sans blocage Wi-Fi
 
     warmup_all_bands(radio.get(), start_ch);
 
