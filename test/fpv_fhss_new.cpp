@@ -2,9 +2,18 @@
 Compilation :
 g++ -std=c++20 -O3 -march=native fpv_fhss_new.cpp -I../devourer/src ../devourer/build/libdevourer.a $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fpv_fhss_new
 
- ./fpv_fhss_new master
- ./fpv_fhss_new slave
+GStreamer (Drone / Master) :
+gst-launch-1.0 videotestsrc is-live=true ! \
+  video/x-raw,width=960,height=540,framerate=30/1 ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=1200 key-int-max=30 option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=1200:vbv-bufsize=60" ! \
+  rtph265pay config-interval=1 mtu=1200 pt=96 ! \
+  udpsink host=127.0.0.1 port=5600
 
+GStreamer (Sol / Slave) :
+gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
+  rtpjitterbuffer latency=40 drop-on-latency=false ! \
+  rtph265depay ! h265parse ! avdec_h265 output-corrupt=true ! \
+  videoconvert ! autovideosink sync=false
 */
 
 #include <algorithm>
@@ -44,14 +53,15 @@ constexpr std::array<std::pair<uint16_t, uint16_t>, 6> RTL8812AU_DEVICES = {{
     {0x2604, 0x0012}  // Tenda U12
 }};
 
-constexpr uint64_t SLOT_DURATION_US       = 50000;  // 50 ms par slot (20 sauts/sec)
-constexpr uint64_t RETUNE_GUARD_US        = 6000;   // 6 ms de stabilisation PLL
+// Découpage TDD optimisé pour slots de 50 ms (20 sauts/sec)
+constexpr uint64_t SLOT_DURATION_US       = 50000;  // 50 ms par slot
+constexpr uint64_t RETUNE_GUARD_US        = 7500;   // 7,5 ms de stabilisation PLL RTL8812AU
 constexpr uint64_t SAME_CH_GUARD_US       = 1500;   // 1,5 ms si même canal
-constexpr uint32_t DOWNLINK_END_US        = 43000;  // Fin fenêtre vidéo à 43 ms
-constexpr uint32_t EOS_START_US           = 43500;  // Fenêtre EOS : 43.5 -> 45.0 ms
-constexpr uint32_t EOS_END_US             = 45000;
-constexpr uint32_t UPLINK_START_US        = 45500;  // Fenêtre Uplink : 45.5 -> 48.5 ms
-constexpr uint32_t UPLINK_END_US          = 48500;
+constexpr uint32_t DOWNLINK_END_US        = 42000;  // Fin fenêtre vidéo à 42,0 ms
+constexpr uint32_t EOS_START_US           = 42500;  // Fenêtre EOS : 42,5 -> 44,0 ms
+constexpr uint32_t EOS_END_US             = 44000;
+constexpr uint32_t UPLINK_START_US        = 44800;  // Fenêtre Uplink : 44,8 -> 47,8 ms
+constexpr uint32_t UPLINK_END_US          = 47800;
 
 constexpr uint64_t MASTER_ROLLBACK_SLOTS  = 24;
 constexpr uint64_t SLAVE_ROLLBACK_SLOTS   = 12;
@@ -84,10 +94,10 @@ struct FpvRadiotapTx {
     uint8_t  it_pad      = 0;
     uint16_t it_len      = 13;
     uint32_t it_present  = (1 << 15) | (1 << 19);
-    uint16_t tx_flags    = 0x0008;
-    uint8_t  mcs_known   = 0x17;
-    uint8_t  mcs_flags   = 0x24;
-    uint8_t  mcs_index   = 3;
+    uint16_t tx_flags    = 0x0008; // NOACK
+    uint8_t  mcs_known   = 0x17;   // BW | MCS | GI | STBC
+    uint8_t  mcs_flags   = 0x24;   // 20MHz | SGI | STBC 1-stream
+    uint8_t  mcs_index   = 3;      // MCS 3 SGI + STBC (Vidéo), MCS 1 SGI + STBC (Uplink)
 };
 
 struct FpvDownlinkFrame {
@@ -301,7 +311,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (Slot 50ms / 20Hz | Pacing adaptatif + Duplication I-Frame | MCS 3 SGI + STBC)\n";
+    std::cout << "[MASTER] Démarré (Slot 50ms / 20Hz | Garde 7.5ms + Duplication I-Frame | MCS 3 SGI + STBC)\n";
     while (g_running.load()) {
         uint64_t now = now_us();
         uint64_t elapsed = now - t0;
@@ -391,7 +401,7 @@ void run_master(IRadio* radio, uint32_t seed) {
                 precise_sleep_until(now_us() + pacing_us);
             } else {
                 uint32_t bucket = offset_us / 10000;
-                if (bucket != last_beacon_bucket && offset_us < 41000) {
+                if (bucket != last_beacon_bucket && offset_us < 40000) {
                     *hdr = FpvDownlinkFrame{};
                     hdr->seq_ctrl        = (seq_num++ << 4);
                     hdr->band_id         = active_band;
