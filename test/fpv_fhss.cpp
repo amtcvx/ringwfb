@@ -13,7 +13,7 @@ gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=9
 
 gst-launch-1.0 videotestsrc is-live=true ! \
   video/x-raw,width=960,height=540,framerate=30/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=1200 key-int-max=8 option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=1200:vbv-bufsize=200" ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=1000 key-int-max=30 option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=1000:vbv-bufsize=80" ! \
   rtph265pay config-interval=1 mtu=1200 pt=96 ! \
   udpsink host=127.0.0.1 port=5600
 
@@ -241,13 +241,13 @@ void run_master(IRadio* radio, uint32_t seed) {
     uint32_t video_pkt_seq = 0;
     uint32_t last_beacon_bucket = 99;
     bool eos_sent_this_slot = false;
-    bool first_pkt_in_slot = true;
+    int burst_dup_count = 2;
 
     uint64_t last_hb_us = t0;
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (Slot 100ms | Garde 8ms + EOS 88.5ms | MCS 3 SGI + STBC)\n";
+    std::cout << "[MASTER] Démarré (Slot 100ms | Pacing 600us + EOS 88.5ms | MCS 3 SGI + STBC)\n";
 
     while (g_running.load()) {
         uint64_t now = now_us();
@@ -297,7 +297,7 @@ void run_master(IRadio* radio, uint32_t seed) {
             last_slot = slot;
             last_beacon_bucket = 99;
             eos_sent_this_slot = false;
-            first_pkt_in_slot = true;
+            burst_dup_count = 2;
             now = now_us();
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
@@ -323,16 +323,16 @@ void run_master(IRadio* radio, uint32_t seed) {
                 size_t total_len = sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + static_cast<size_t>(n);
                 radio->send_packet(tx_buf.data(), total_len);
 
-                if (first_pkt_in_slot || n < 350) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(350));
+                if (burst_dup_count > 0 || n < 350) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(450));
                     hdr->seq_ctrl = (seq_num++ << 4);
                     radio->send_packet(tx_buf.data(), total_len);
-                    first_pkt_in_slot = false;
+                    if (burst_dup_count > 0) burst_dup_count--;
                 }
 
                 tx_bytes_sec += static_cast<uint64_t>(n);
                 tx_pkts_sec++;
-                std::this_thread::sleep_for(std::chrono::microseconds(250));
+                std::this_thread::sleep_for(std::chrono::microseconds(600));
             } else {
                 uint32_t bucket = offset_us / 15000;
                 if (bucket != last_beacon_bucket && offset_us < 85000) {
