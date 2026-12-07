@@ -5,7 +5,7 @@ g++ -std=c++20 -O3 -march=native fpv_fhss_new.cpp -I../devourer/src ../devourer/
 GStreamer (Drone / Master) :
 gst-launch-1.0 videotestsrc is-live=true ! \
   video/x-raw,width=960,height=540,framerate=30/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=1200 key-int-max=15 option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:intra-refresh=1:vbv-maxrate=1200:vbv-bufsize=50" ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=1200 key-int-max=30 option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=1200:vbv-bufsize=80" ! \
   rtph265pay config-interval=1 mtu=1100 pt=96 ! \
   udpsink host=127.0.0.1 port=5600
 
