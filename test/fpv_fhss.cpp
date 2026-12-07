@@ -40,7 +40,7 @@ gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,width=1280,height=720,fra
 
 constexpr uint16_t TARGET_VID            = 0x0b05;
 constexpr uint16_t TARGET_PID            = 0x17d2;
-constexpr uint64_t SLOT_DURATION_US      = 25000; // 25 ms par slot
+constexpr uint64_t SLOT_DURATION_US = 50000; // 50 ms par slot (20 sauts/sec)
 constexpr uint64_t MASTER_ROLLBACK_SLOTS = 30;
 constexpr uint64_t SLAVE_ROLLBACK_SLOTS  = 15;
 constexpr uint16_t UDP_VIDEO_PORT        = 5600;
@@ -292,8 +292,7 @@ void run_master(IRadio* radio, uint32_t seed) {
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
 
-        // Fenêtre Downlink : 3.5 ms -> 19.5 ms avec Batch TX USB
-        if (offset_us >= 3500 && offset_us < 19500) {
+	if (offset_us >= 5000 && offset_us < 43000) {
             size_t batch_count = 0;
 
             while (batch_count < BATCH_SIZE) {
@@ -589,8 +588,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 uplink_sent_this_slot = false;
             }
 
-            // Fenêtre Uplink TDD : 20.0 ms -> 22.5 ms
-            if (offset_us >= 20000 && offset_us <= 22500 && !uplink_sent_this_slot) {
+            if (offset_us >= 44000 && offset_us <= 47000 && !uplink_sent_this_slot) {
                 const auto& band_chs = get_band_channels(active_band);
                 uint32_t new_mask = 0;
                 size_t active_cnt = 0;
