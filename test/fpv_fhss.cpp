@@ -5,14 +5,14 @@ g++ -std=c++20 -O2 fpv_fhss.cpp -I../devourer/src ../devourer/build/libdevourer.
 ./fpv_fhss slave 
 
 gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
-  rtph265depay ! h265parse ! avdec_h265 ! \
+  rtph265depay ! h265parse ! avdec_h265 output-corrupt=true ! \
   videoconvert ! autovideosink sync=false
 
 ./fpv_fhss master 
 
 gst-launch-1.0 videotestsrc is-live=true ! \
   video/x-raw,width=1280,height=720,framerate=60/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=4000 key-int-max=30 ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=4000 key-int-max=30 option-string="intra-refresh=1:repeat-headers=1:slices=4" ! \
   rtph265pay config-interval=1 mtu=1350 pt=96 ! \
   udpsink host=127.0.0.1 port=5600
 
@@ -290,8 +290,7 @@ void run_master(IRadio* radio, uint32_t seed) {
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
 
-        // Fenêtre Downlink : 0 ms -> 18.0 ms
-        if (offset_us < 18000) {
+        if (offset_us >= 2500 && offset_us < 18000) {
             ssize_t n = recv(udp_fd, payload_ptr, MAX_UDP_PAYLOAD, 0);
             if (n > 0) {
                 *hdr = FpvDownlinkFrame{};
