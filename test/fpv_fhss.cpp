@@ -3,13 +3,22 @@ g++ -std=c++20 -O2 fpv_fhss.cpp -I../devourer/src ../devourer/build/libdevourer.
 
 
 ./fpv_fhss slave 
+[SLAVE] Recherche sur les 37 canaux (5GHz + 2.4GHz)...
+[HB SLAVE] SEARCH | 5GHz | CH:100 | SNR:15/15 dB | RX:0 kbps (0 ok / 0 lost = 0%)
+...
+[HB SLAVE] LOCKED | 5GHz | CH:100 | SNR:56/54 dB | RX:1037 kbps (134 ok / 3 lost = 2.1%)
+
 
 gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
   rtpjitterbuffer latency=120 drop-on-latency=false ! \
   rtph265depay ! h265parse ! avdec_h265 output-corrupt=true ! \
   videoconvert ! autovideosink sync=true
 
-./fpv_fhss master 
+
+./fpv_fhss master
+[MASTER] Démarré (Slot 100ms | Pacing 600us + EOS 88.5ms | MCS 3 SGI + STBC)
+[HB MASTER] 5GHz | CH:44 | Mask:0xffffffff | TX:0 kbps (0 pkt/s)
+[HB MASTER] 5GHz | CH:112 | Mask:0xffffffff | TX:0 kbps (0 pkt/s)
 
 gst-launch-1.0 videotestsrc is-live=true ! \
   video/x-raw,width=960,height=540,framerate=30/1 ! \
