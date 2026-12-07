@@ -5,17 +5,17 @@ g++ -std=c++20 -O2 fpv_fhss.cpp -I../devourer/src ../devourer/build/libdevourer.
 ./fpv_fhss slave 
 
 gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
-  rtpjitterbuffer latency=30 drop-on-latency=true ! \
-  rtph265depay ! avdec_h265 output-corrupt=true ! \
+  rtpjitterbuffer latency=40 drop-on-latency=true ! \
+  rtph265depay ! h265parse ! avdec_h265 output-corrupt=true ! \
   videoconvert ! autovideosink sync=false
 
 
 ./fpv_fhss master 
 
 gst-launch-1.0 videotestsrc is-live=true ! \
-  video/x-raw,width=1280,height=720,framerate=60/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2200 key-int-max=12 option-string="bframes=0:repeat-headers=1:vbv-maxrate=2200:vbv-bufsize=300" ! \
-  rtph265pay config-interval=1 mtu=1300 pt=96 ! \
+  video/x-raw,width=960,height=540,framerate=30/1 ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=1200 key-int-max=10 option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=1200:vbv-bufsize=200" ! \
+  rtph265pay config-interval=1 mtu=1200 pt=96 ! \
   udpsink host=127.0.0.1 port=5600
 
 */
