@@ -187,6 +187,7 @@ void run_master(IRadio* radio, const std::vector<uint8_t>& base_channels, const 
     uint8_t current_ch = active_hop_table[0];
     uint16_t active_mask = 0xFFFF;
     uint16_t seq_num = 0;
+    uint32_t last_beacon_bucket = 99;
 
     uint64_t last_hb_us = t0;
     uint64_t tx_bytes_sec = 0;
@@ -230,6 +231,7 @@ void run_master(IRadio* radio, const std::vector<uint8_t>& base_channels, const 
                 current_ch = target_ch;
             }
             last_slot = slot;
+            last_beacon_bucket = 99;
             now = now_us();
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
@@ -250,7 +252,9 @@ void run_master(IRadio* radio, const std::vector<uint8_t>& base_channels, const 
                 tx_bytes_sec += static_cast<uint64_t>(n);
                 tx_pkts_sec++;
             } else {
-                if (offset_us < 1000) {
+                // Balises espacées toutes les 4 ms au repos (à ~2 ms, ~6 ms, ~10 ms)
+                uint32_t bucket = offset_us / 4000;
+                if (bucket != last_beacon_bucket && offset_us >= 2000 && offset_us < 13000) {
                     *hdr = FpvDownlinkFrame{};
                     hdr->seq_ctrl        = (seq_num++ << 4);
                     hdr->slot_index      = static_cast<uint32_t>(slot);
@@ -260,6 +264,7 @@ void run_master(IRadio* radio, const std::vector<uint8_t>& base_channels, const 
                     hdr->echo_apply_slot = echo_apply_slot.load();
                     hdr->payload_len     = 0;
                     radio->send_packet(tx_buf.data(), sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame));
+                    last_beacon_bucket = bucket;
                 }
                 std::this_thread::sleep_for(std::chrono::microseconds(250));
             }
@@ -322,14 +327,20 @@ void run_slave(IRadio* radio, const std::vector<uint8_t>& base_channels, const s
 
             if (!locked.load()) {
                 master_t0_est.store(est_t0);
+                last_rx_slot.store(hdr->slot_index);
                 locked.store(true);
                 std::cout << "[SLAVE] Verrouillé sur slot " << hdr->slot_index << "\n";
             } else {
                 int64_t prev = master_t0_est.load();
-                master_t0_est.store((prev * 3 + est_t0) / 4);
+                int64_t diff = est_t0 - prev;
+                if (std::abs(diff) < 5000) {
+                    master_t0_est.store(prev + (diff / 8));
+                } else {
+                    master_t0_est.store(est_t0);
+                }
+                last_rx_slot.store(hdr->slot_index);
             }
 
-            last_rx_slot.store(hdr->slot_index);
             master_active_mask.store(hdr->active_mask);
             rx_echo_mask.store(hdr->echo_mask);
             rx_echo_apply_slot.store(hdr->echo_apply_slot);
@@ -432,11 +443,13 @@ void run_slave(IRadio* radio, const std::vector<uint8_t>& base_channels, const s
                     active_hop_table = apply_channel_mask(base_hop_table, base_channels, active_mask);
                 }
 
-                if (slot > last_rx_slot.load() + 3) {
+                // Tolérance de perte de synchro étendue à 15 slots (300 ms)
+                if (slot > last_rx_slot.load() + 15) {
                     locked.store(false);
                     active_mask = 0xFFFF;
                     active_hop_table = base_hop_table;
                     scan_idx = 0;
+                    last_slot = UINT64_MAX;
                     radio->FastRetune(base_channels[0], true);
                     current_ch.store(base_channels[0]);
                     last_scan_us = now;
@@ -562,6 +575,12 @@ int main(int argc, char* argv[]) {
     SelectedChannel cfg{start_ch, 0, CHANNEL_WIDTH_20};
     radio->InitWrite(cfg);
     radio->SetCcaMode(true);
+
+    // Pré-chauffage du cache RF sur tous les canaux (élimine la latence de 42 ms au 1er saut)
+    for (uint8_t ch : base_channels) {
+        radio->FastRetune(ch, true);
+    }
+    radio->FastRetune(start_ch, true);
 
     if (is_master) {
         run_master(radio.get(), base_channels, base_hop_table);
