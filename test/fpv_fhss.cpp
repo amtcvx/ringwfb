@@ -4,12 +4,12 @@ g++ -std=c++20 -O2 fpv_fhss.cpp -I../devourer/src ../devourer/build/libdevourer.
 
 ./fpv_fhss slave 
 
-gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! rtpjitterbuffer latency=15 drop-on-latency=true ! rtph265depay ! h265parse ! avdec_h265 output-corrupt=true ! videoconvert ! autovideosink sync=false
+gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! rtpjitterbuffer latency=25 drop-on-latency=true ! rtph265depay ! h265parse ! avdec_h265 ! videoconvert ! autovideosink sync=false
 
 
 ./fpv_fhss master 
 
-gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,width=1280,height=720,framerate=60/1 ! x265enc tune=zerolatency speed-preset=ultrafast bitrate=3500 key-int-max=30 option-string="intra-refresh=1:repeat-headers=1" ! rtph265pay config-interval=1 mtu=1350 pt=96 ! udpsink host=127.0.0.1 port=5600
+gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,width=1280,height=720,framerate=60/1 ! x265enc tune=zerolatency speed-preset=ultrafast bitrate=3000 key-int-max=15 option-string="bframes=0:repeat-headers=1:vbv-maxrate=3000:vbv-bufsize=600" ! rtph265pay config-interval=1 mtu=1300 pt=96 ! udpsink host=127.0.0.1 port=5600
 
 
 */
@@ -72,7 +72,7 @@ struct FpvRadiotapTx {
     uint16_t tx_flags    = 0x0008; // NOACK
     uint8_t  mcs_known   = 0x17;   // BW | MCS | GI | STBC
     uint8_t  mcs_flags   = 0x24;   // 20MHz | SGI | STBC 1-stream (2 antennes)
-    uint8_t  mcs_index   = 2;      // MCS 2 (Vidéo), MCS 1 (Uplink)
+    uint8_t  mcs_index   = 3;      // MCS 3 SGI (Vidéo), MCS 1 SGI (Uplink)
 };
 
 struct FpvDownlinkFrame {
@@ -90,6 +90,7 @@ struct FpvDownlinkFrame {
     uint32_t echo_mask       = 0xFFFFFFFF;
     uint8_t  echo_band       = 1;
     uint32_t echo_apply_slot = 0;
+    uint32_t pkt_seq         = 0;      // Séquence vidéo continue pour calcul des pertes
     uint16_t payload_len     = 0;
 };
 
@@ -222,20 +223,21 @@ void run_master(IRadio* radio, uint32_t seed) {
     auto* hdr  = reinterpret_cast<FpvDownlinkFrame*>(tx_buf.data() + sizeof(FpvRadiotapTx));
     uint8_t* payload_ptr = tx_buf.data() + sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame);
     *rtap = FpvRadiotapTx{};
-    rtap->mcs_index = 2;
+    rtap->mcs_index = 3; // MCS 3 SGI + STBC (28.9 Mbps 1SS / 57.8 Mbps 2SS)
 
     const uint64_t t0 = now_us();
     uint64_t last_slot = UINT64_MAX;
     uint8_t current_ch = active_hop_table[0];
     uint32_t active_mask = 0xFFFFFFFF;
     uint16_t seq_num = 0;
+    uint32_t video_pkt_seq = 0;
     uint32_t last_beacon_bucket = 99;
 
     uint64_t last_hb_us = t0;
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (24 canaux 5G + 13 canaux 2.4G en 20 MHz STBC+SGI)\n";
+    std::cout << "[MASTER] Démarré (MCS 3 SGI + STBC | 24 canaux 5G + 13 canaux 2.4G)\n";
 
     while (g_running.load()) {
         uint64_t now = now_us();
@@ -285,8 +287,8 @@ void run_master(IRadio* radio, uint32_t seed) {
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
 
-        // Fenêtre Downlink : 3.5 ms -> 18.5 ms (laisse 3.5 ms au Slave pour verrouiller le canal)
-        if (offset_us >= 3500 && offset_us < 18500) {
+        // Fenêtre Downlink : 2.5 ms -> 19.5 ms
+        if (offset_us >= 2500 && offset_us < 19500) {
             ssize_t n = recv(udp_fd, payload_ptr, MAX_UDP_PAYLOAD, 0);
             if (n > 0) {
                 *hdr = FpvDownlinkFrame{};
@@ -298,17 +300,15 @@ void run_master(IRadio* radio, uint32_t seed) {
                 hdr->echo_mask       = echo_mask.load();
                 hdr->echo_band       = echo_band.load();
                 hdr->echo_apply_slot = echo_apply_slot.load();
+                hdr->pkt_seq         = video_pkt_seq++;
                 hdr->payload_len     = static_cast<uint16_t>(n);
                 radio->send_packet(tx_buf.data(), sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + static_cast<size_t>(n));
 
                 tx_bytes_sec += static_cast<uint64_t>(n);
                 tx_pkts_sec++;
-
-                // Pacing USB : évite la saturation du FIFO TX lors des rafales post-saut
-                std::this_thread::sleep_for(std::chrono::microseconds(150));
             } else {
                 uint32_t bucket = offset_us / 5000;
-                if (bucket != last_beacon_bucket && offset_us >= 4000 && offset_us < 17500) {
+                if (bucket != last_beacon_bucket && offset_us >= 3500 && offset_us < 18500) {
                     *hdr = FpvDownlinkFrame{};
                     hdr->seq_ctrl        = (seq_num++ << 4);
                     hdr->band_id         = active_band;
@@ -322,10 +322,10 @@ void run_master(IRadio* radio, uint32_t seed) {
                     radio->send_packet(tx_buf.data(), sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame));
                     last_beacon_bucket = bucket;
                 }
-                std::this_thread::sleep_for(std::chrono::microseconds(250));
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
             }
         } else {
-            std::this_thread::sleep_for(std::chrono::microseconds(300));
+            std::this_thread::sleep_for(std::chrono::microseconds(250));
         }
 
         if (now - last_hb_us >= 1000000) {
@@ -378,6 +378,10 @@ void run_slave(IRadio* radio, uint32_t seed) {
     std::atomic<uint32_t> rx_echo_apply_slot{0};
     std::atomic<uint64_t> rx_bytes_sec{0};
     std::atomic<uint32_t> rx_pkts_sec{0};
+    std::atomic<uint32_t> rx_lost_sec{0};
+
+    uint32_t last_video_seq = 0;
+    bool has_video_seq = false;
 
     std::thread rx_thread([&]() {
         radio->StartRxLoop([&](const Packet& pkt) {
@@ -430,6 +434,12 @@ void run_slave(IRadio* radio, uint32_t seed) {
             st.rx_ok.fetch_add(1);
 
             if (hdr->payload_len > 0) {
+                if (has_video_seq && hdr->pkt_seq > last_video_seq + 1) {
+                    rx_lost_sec.fetch_add(hdr->pkt_seq - last_video_seq - 1);
+                }
+                last_video_seq = hdr->pkt_seq;
+                has_video_seq = true;
+
                 const uint8_t* video_ptr = pkt.Data.data() + sizeof(FpvDownlinkFrame);
                 sendto(udp_fd, video_ptr, hdr->payload_len, 0,
                        reinterpret_cast<sockaddr*>(&gs_addr), sizeof(gs_addr));
@@ -442,7 +452,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
     auto* up_rtap = reinterpret_cast<FpvRadiotapTx*>(uplink_buf.data());
     auto* up_hdr  = reinterpret_cast<FpvUplinkFrame*>(uplink_buf.data() + sizeof(FpvRadiotapTx));
     *up_rtap = FpvRadiotapTx{};
-    up_rtap->mcs_index = 1;
+    up_rtap->mcs_index = 1; // MCS 1 SGI + STBC pour le lien de contrôle montant
 
     uint64_t last_slot = UINT64_MAX;
     uint32_t active_mask = 0xFFFFFFFF;
@@ -531,6 +541,7 @@ void run_slave(IRadio* radio, uint32_t seed) {
                     active_hop_table = table_5g;
                     scan_idx = 0;
                     last_slot = UINT64_MAX;
+                    has_video_seq = false;
                     radio->FastRetune(scan_list[0], true);
                     current_ch.store(scan_list[0]);
                     last_scan_us = now;
@@ -547,7 +558,8 @@ void run_slave(IRadio* radio, uint32_t seed) {
                 uplink_sent_this_slot = false;
             }
 
-            if (offset_us >= 19500 && offset_us <= 22000 && !uplink_sent_this_slot) {
+            // Fenêtre Uplink TDD : 20.0 ms -> 22.5 ms
+            if (offset_us >= 20000 && offset_us <= 22500 && !uplink_sent_this_slot) {
                 const auto& band_chs = get_band_channels(active_band);
                 uint32_t new_mask = 0;
                 size_t active_cnt = 0;
@@ -594,18 +606,21 @@ void run_slave(IRadio* radio, uint32_t seed) {
         if (now - last_hb_us >= 1000000) {
             uint64_t bytes = rx_bytes_sec.exchange(0);
             uint32_t pkts  = rx_pkts_sec.exchange(0);
+            uint32_t lost  = rx_lost_sec.exchange(0);
+            uint32_t total = pkts + lost;
+            float loss_pct = (total > 0) ? (100.0f * lost / total) : 0.0f;
+
             uint32_t kbps  = static_cast<uint32_t>((bytes * 8) / 1000);
             uint8_t ch     = current_ch.load();
-
-            float snr_a = afh_stats[ch].snr_a_x100.load() / 100.0f;
-            float snr_b = afh_stats[ch].snr_b_x100.load() / 100.0f;
+            float snr_a    = afh_stats[ch].snr_a_x100.load() / 100.0f;
+            float snr_b    = afh_stats[ch].snr_b_x100.load() / 100.0f;
 
             std::cout << "[HB SLAVE] " << (locked.load() ? "LOCKED" : "SEARCH")
                       << " | " << (active_band == 1 ? "5GHz" : "2.4GHz")
                       << " | CH:" << static_cast<int>(ch)
-                      << " | SNR A/B:" << static_cast<int>(snr_a) << "/" << static_cast<int>(snr_b) << " dB"
-                      << " | Mask:0x" << std::hex << active_mask << std::dec
-                      << " | RX:" << kbps << " kbps (" << pkts << " pkt/s)\n";
+                      << " | SNR:" << static_cast<int>(snr_a) << "/" << static_cast<int>(snr_b) << " dB"
+                      << " | RX:" << kbps << " kbps (" << pkts << " ok / " << lost << " lost = "
+                      << static_cast<int>(loss_pct * 10) / 10.0f << "%)\n";
             last_hb_us = now;
         }
 
