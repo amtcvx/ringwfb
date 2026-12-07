@@ -5,8 +5,8 @@ g++ -std=c++20 -O2 fpv_fhss.cpp -I../devourer/src ../devourer/build/libdevourer.
 ./fpv_fhss slave 
 
 gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
-  rtpjitterbuffer latency=30 drop-on-latency=true ! \
-  rtph265depay ! h265parse ! avdec_h265 ! \
+  rtpjitterbuffer latency=25 drop-on-latency=true ! \
+  rtph265depay ! h265parse ! avdec_h265 output-corrupt=true ! \
   videoconvert ! autovideosink sync=false
 
 
@@ -14,10 +14,9 @@ gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=9
 
 gst-launch-1.0 videotestsrc is-live=true ! \
   video/x-raw,width=1280,height=720,framerate=60/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2200 key-int-max=10 option-string="bframes=0:repeat-headers=1:vbv-maxrate=2200:vbv-bufsize=300" ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2200 key-int-max=12 option-string="bframes=0:repeat-headers=1:vbv-maxrate=2200:vbv-bufsize=300" ! \
   rtph265pay config-interval=1 mtu=1300 pt=96 ! \
   udpsink host=127.0.0.1 port=5600
-
 
 */
 #include <algorithm>
@@ -233,6 +232,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     rtap->mcs_index = 3; // MCS 3 SGI + STBC
 
     const uint64_t t0 = now_us();
+    uint64_t slot_ready_us = t0;
     uint64_t last_slot = UINT64_MAX;
     uint8_t current_ch = active_hop_table[0];
     uint32_t active_mask = 0xFFFFFFFF;
@@ -244,7 +244,7 @@ void run_master(IRadio* radio, uint32_t seed) {
     uint64_t tx_bytes_sec = 0;
     uint32_t tx_pkts_sec = 0;
 
-    std::cout << "[MASTER] Démarré (Slot 50ms | MCS 3 SGI + STBC | 24 canaux 5G + 13 canaux 2.4G)\n";
+    std::cout << "[MASTER] Démarré (Slot 50ms | Garde dynamique +2.5ms | MCS 3 SGI + STBC)\n";
 
     while (g_running.load()) {
         uint64_t now = now_us();
@@ -287,6 +287,9 @@ void run_master(IRadio* radio, uint32_t seed) {
             if (target_ch != current_ch) {
                 radio->FastRetune(target_ch, true);
                 current_ch = target_ch;
+                slot_ready_us = now_us() + 2500; // Garde dynamique de 2.5 ms après la fin réelle du retune
+            } else {
+                slot_ready_us = now_us() + 1000;
             }
             last_slot = slot;
             last_beacon_bucket = 99;
@@ -294,8 +297,8 @@ void run_master(IRadio* radio, uint32_t seed) {
             offset_us = static_cast<uint32_t>((now - t0) % SLOT_DURATION_US);
         }
 
-        // Fenêtre Downlink : 4.0 ms -> 44.0 ms (40 ms continus par slot de 50 ms)
-        if (offset_us >= 4000 && offset_us < 44000) {
+        // Fenêtre Downlink : après la garde dynamique -> 44.0 ms
+        if (now >= slot_ready_us && offset_us < 44000) {
             ssize_t n = recv(udp_fd, payload_ptr, MAX_UDP_PAYLOAD, 0);
             if (n > 0) {
                 *hdr = FpvDownlinkFrame{};
@@ -313,7 +316,6 @@ void run_master(IRadio* radio, uint32_t seed) {
                 size_t total_len = sizeof(FpvRadiotapTx) + sizeof(FpvDownlinkFrame) + static_cast<size_t>(n);
                 radio->send_packet(tx_buf.data(), total_len);
 
-                // Duplication des petits paquets d'en-tête RTP (< 250 octets)
                 if (n < 250) {
                     std::this_thread::sleep_for(std::chrono::microseconds(150));
                     hdr->seq_ctrl = (seq_num++ << 4);
@@ -325,7 +327,7 @@ void run_master(IRadio* radio, uint32_t seed) {
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
             } else {
                 uint32_t bucket = offset_us / 10000;
-                if (bucket != last_beacon_bucket && offset_us >= 5000 && offset_us < 42000) {
+                if (bucket != last_beacon_bucket && offset_us < 42000) {
                     *hdr = FpvDownlinkFrame{};
                     hdr->seq_ctrl        = (seq_num++ << 4);
                     hdr->band_id         = active_band;
