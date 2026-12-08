@@ -1,11 +1,21 @@
 
 
+gst-launch-1.0 \
+  videotestsrc is-live=true ! \
+  video/x-raw,format=I420,width=1280,height=720,framerate=30/1 ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=3000 key-int-max=30 \
+    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=3000:vbv-bufsize=450" ! \
+  rtph265pay config-interval=1 mtu=1400 ! \
+  udpsink host=127.0.0.1 port=5000 sync=false async=false
 
-ultrascan_fast_video_in.cpp
-=> swith to best freq
+gst-launch-1.0 \
+  udpsrc port=5000 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
+  rtpjitterbuffer latency=20 drop-on-latency=true ! \
+  rtph265depay ! \
+  h265parse ! \
+  avdec_h265 ! \
+  autovideosink sync=false
 
-ultrascan_fast_video_out.cpp
-=> track
 
 
 
