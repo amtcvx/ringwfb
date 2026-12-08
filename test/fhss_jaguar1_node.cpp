@@ -1,9 +1,9 @@
 /*
 g++ -std=c++20 -O2 fhss_jaguar1_node.cpp -I../devourer/src -L../devourer/build -ldevourer $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_jaguar1_node
 
-./fhss_jaguar1_node 0x20260B0517D2 60 tx
+./fhss_jaguar1_node 0x20260B0517D2 80 tx
 
-./fhss_jaguar1_node 0x20260B0517D2 60 rx
+./fhss_jaguar1_node 0x20260B0517D2 80 rx
 
 */
 #include <algorithm>
@@ -142,9 +142,9 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
-    // Défaut recommandé : intra_dwell_ms = 60 ms (FastRetune intra-bande < 1,2 ms)
+    // Défaut recommandé : intra_dwell_ms = 80 ms (absorbe le 1er saut post-bande à 42 ms + sauts suivants à 0,5 ms)
     uint64_t hop_seed = (argc > 1) ? std::stoull(argv[1], nullptr, 0) : 0x20260B0517D2ULL;
-    uint32_t intra_dwell_ms = (argc > 2) ? static_cast<uint32_t>(std::stoul(argv[2])) : 60;
+    uint32_t intra_dwell_ms = (argc > 2) ? static_cast<uint32_t>(std::stoul(argv[2])) : 80;
     bool master_tx_mode = (argc > 3 && std::string(argv[3]) == "tx");
 
     auto hop_sequence = build_band_grouped_sequence(hop_seed);
@@ -231,7 +231,7 @@ int main(int argc, char* argv[]) {
     radio->InitWrite(init_ch);
     radio->SetCcaMode(true);
 
-    // 3. Callback RX : verrouillage synchro et calcul d'erreur de phase sans à-coup
+    // 3. Callback RX : verrouillage synchro et calcul d'erreur de phase protégé contre les paquets tardifs
     auto rx_callback = [&](const Packet& pkt) {
         uint64_t rx_arrival_us = now_us();
         uint8_t idx = current_hop_idx.load(std::memory_order_relaxed);
@@ -262,8 +262,10 @@ int main(int argc, char* argv[]) {
             if (hb->magic == HB_MAGIC && hb->version == HB_VERSION) {
                 heartbeat_rx_count.fetch_add(1, std::memory_order_relaxed);
 
+                // Recalage sur l'index FHSS sans jamais reculer d'un cran sur un paquet tardif
                 uint8_t remote_idx = hb->current_hop_idx;
-                if (remote_idx < 38) {
+                uint8_t local_idx = current_hop_idx.load(std::memory_order_relaxed);
+                if (remote_idx < 38 && (remote_idx >= local_idx || (local_idx > 30 && remote_idx < 5))) {
                     current_hop_idx.store(remote_idx, std::memory_order_relaxed);
                 }
 
@@ -271,8 +273,6 @@ int main(int argc, char* argv[]) {
                 uint32_t slot_dwell = active_slot_dwell_ms.load(std::memory_order_relaxed);
                 int64_t arrival_offset_us = static_cast<int64_t>(rx_arrival_us) - static_cast<int64_t>(slot_t0);
 
-                // Sur un créneau intra-bande, le TX envoie juste après son retune (~1,5 ms).
-                // On vise une arrivée autour de 15 % du créneau (ex. 9 ms sur 60 ms) avec correction bornée à ±5 ms.
                 int64_t target_offset_us = (slot_dwell == INTER_BAND_DWELL_MS)
                     ? 460000LL
                     : static_cast<int64_t>(slot_dwell * 150);
@@ -464,10 +464,10 @@ int main(int argc, char* argv[]) {
 
         if (master_tx_mode || is_locked.load(std::memory_order_relaxed)) {
             send_heartbeat();
-            // Sur une bascule inter-bande (550 ms), envoie un second Heartbeat 50 ms plus tard
-            // pour garantir le verrouillage même si un des deux adaptateurs a retuné plus lentement.
+            // Sur une bascule inter-bande (550 ms), envoie un second Heartbeat 25 ms plus tard
+            // pour garantir le verrouillage bien avant la fin du créneau.
             if (band_changed) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
                 send_heartbeat();
             }
         }
