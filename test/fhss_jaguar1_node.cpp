@@ -1,9 +1,9 @@
 /*
 g++ -std=c++20 -O2 fhss_jaguar1_node.cpp -I../devourer/src -L../devourer/build -ldevourer $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_jaguar1_node
 
-./fhss_jaguar1_node 0x20260B0517D2 110 tx
+./fhss_jaguar1_node 0x20260B0517D2 110 tx 5000 mixte
 
-./fhss_jaguar1_node 0x20260B0517D2 110 rx
+./fhss_jaguar1_node 0x20260B0517D2 110 rx 5000 mixte
 
 sync_trace.csv
 video_trace.csv
@@ -65,7 +65,7 @@ constexpr uint16_t TARGET_PID = 0x17d2; // USB-AC56 (RTL8812AU - jaguar1)
 
 constexpr uint16_t VIDEO_UDP_PORT = 5000;
 constexpr size_t MAX_UDP_PAYLOAD = 1460;
-constexpr size_t MAX_TX_QUEUE_PACKETS = 300; // Absorbe les bascules de 480 ms sans drop
+constexpr size_t MAX_TX_QUEUE_PACKETS = 350;
 
 // 13 canaux 2,4 GHz + 25 canaux 5 GHz (incluant le canal 144) = 38 canaux valides
 constexpr std::array<uint8_t, 13> CHANNELS_2G = {
@@ -78,7 +78,7 @@ constexpr std::array<uint8_t, 25> CHANNELS_5G = {
     149, 153, 157, 161, 165
 };
 
-constexpr uint32_t INTER_BAND_DWELL_MS = 580;
+constexpr uint32_t INTER_BAND_DWELL_MS = 680;
 
 constexpr std::array<uint8_t, 4> HB_MAGIC = {'O', 'I', 'P', 'C'};
 constexpr uint8_t HB_VERSION = 1;
@@ -95,7 +95,7 @@ struct FrameHeader {
 struct HeartbeatPayload {
     FrameHeader hdr;
     uint8_t current_hop_idx;
-    uint16_t slot_offset_ms; // Instant exact d'émission dans le créneau TX (ms)
+    uint16_t slot_offset_ms;
     uint32_t seq_num;
     uint32_t tx_tsf_low_us;
     int8_t reported_rssi;
@@ -109,7 +109,6 @@ struct VideoChunkHeader {
     uint16_t payload_len;
 };
 
-// En-tête Radiotap 20 MHz + SGI (400 ns) + STBC 1-stream (MCS dynamique par bande)
 struct RadiotapTxStbcSgi {
     uint8_t it_version = 0;
     uint8_t it_pad = 0;
@@ -117,7 +116,7 @@ struct RadiotapTxStbcSgi {
     uint32_t it_present = (1u << 19); // IEEE80211_RADIOTAP_MCS
     uint8_t mcs_known = 0x01 | 0x02 | 0x04 | 0x20; // BW | MCS | GI | STBC
     uint8_t mcs_flags = 0x00 | 0x04 | (1u << 5);   // 20 MHz | SGI (400 ns) | STBC 1-stream
-    uint8_t mcs_index = 6;                         // Mis à jour dynamiquement (6 en 5G, 3 en 2.4G)
+    uint8_t mcs_index = 6;                         // Mis à jour dynamiquement (6 en 5G, 1 en 2.4G)
 };
 
 struct Ieee80211Hdr {
@@ -161,7 +160,8 @@ bool is_5ghz(uint8_t ch) {
     return ch >= 36;
 }
 
-std::array<uint8_t, 38> build_band_grouped_sequence(uint64_t seed) {
+// Construit la séquence selon le profil : "5g" (25 canaux), "2g" (13 canaux) ou "mixte" (38 canaux)
+std::vector<uint8_t> build_hop_sequence_by_profile(uint64_t seed, const std::string& profile) {
     std::array<uint8_t, 13> pool_2g = CHANNELS_2G;
     std::array<uint8_t, 25> pool_5g = CHANNELS_5G;
 
@@ -169,18 +169,28 @@ std::array<uint8_t, 38> build_band_grouped_sequence(uint64_t seed) {
     std::shuffle(pool_2g.begin(), pool_2g.end(), rng);
     std::shuffle(pool_5g.begin(), pool_5g.end(), rng);
 
-    std::array<uint8_t, 38> seq{};
-    size_t out = 0, i5 = 0, i2 = 0;
+    std::vector<uint8_t> seq;
+    if (profile == "5g") {
+        seq.assign(pool_5g.begin(), pool_5g.end());
+        return seq;
+    }
+    if (profile == "2g") {
+        seq.assign(pool_2g.begin(), pool_2g.end());
+        return seq;
+    }
 
+    // Profil "mixte" (38 canaux regroupés par blocs de bande)
+    seq.reserve(38);
+    size_t i5 = 0, i2 = 0;
     constexpr std::array<size_t, 3> blocks_5g = {9, 8, 8};
     constexpr std::array<size_t, 3> blocks_2g = {5, 4, 4};
 
     for (size_t b = 0; b < 3; ++b) {
         for (size_t k = 0; k < blocks_5g[b] && i5 < pool_5g.size(); ++k) {
-            seq[out++] = pool_5g[i5++];
+            seq.push_back(pool_5g[i5++]);
         }
         for (size_t k = 0; k < blocks_2g[b] && i2 < pool_2g.size(); ++k) {
-            seq[out++] = pool_2g[i2++];
+            seq.push_back(pool_2g[i2++]);
         }
     }
     return seq;
@@ -192,13 +202,14 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
-    // Défaut recommandé : intra_dwell_ms = 110 ms
     uint64_t hop_seed = (argc > 1) ? std::stoull(argv[1], nullptr, 0) : 0x20260B0517D2ULL;
     uint32_t intra_dwell_ms = (argc > 2) ? static_cast<uint32_t>(std::stoul(argv[2])) : 110;
     bool master_tx_mode = (argc > 3 && std::string(argv[3]) == "tx");
     uint16_t udp_port = (argc > 4) ? static_cast<uint16_t>(std::stoul(argv[4])) : VIDEO_UDP_PORT;
+    std::string band_profile = (argc > 5) ? std::string(argv[5]) : "mixte";
 
-    auto hop_sequence = build_band_grouped_sequence(hop_seed);
+    auto hop_sequence = build_hop_sequence_by_profile(hop_seed, band_profile);
+    const size_t num_channels = hop_sequence.size();
 
     int udp_sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (udp_sock < 0) {
@@ -272,7 +283,8 @@ int main(int argc, char* argv[]) {
     auto adapter_caps = radio->GetAdapterCaps();
     std::cout << "Radio détectée : " << adapter_caps.chip_name
               << " | STBC_OK=" << tx_caps.stbc_ok
-              << " | Pont UDP port=" << udp_port << "\n";
+              << " | Profil=" << band_profile << " (" << num_channels << " canaux)"
+              << " | Port UDP=" << udp_port << "\n";
 
     auto t0_epoch = std::chrono::steady_clock::now();
     auto now_us = [&]() -> uint64_t {
@@ -314,13 +326,12 @@ int main(int argc, char* argv[]) {
     });
 
     std::mutex stats_mtx;
-    std::array<ChannelStats, 38> channel_stats{};
+    std::vector<ChannelStats> channel_stats(num_channels);
     std::atomic<uint8_t> current_hop_idx{0};
     std::atomic<uint64_t> heartbeat_rx_count{0};
     std::atomic<int32_t> last_tsf_delta_us{0};
     std::atomic<int8_t> last_rx_rssi{-100};
     std::atomic<int8_t> last_rx_snr{0};
-    std::atomic<int8_t> cached_thermal_delta{0};
 
     std::atomic<bool> is_locked{master_tx_mode};
     std::atomic<bool> force_wakeup_now{false};
@@ -339,6 +350,7 @@ int main(int argc, char* argv[]) {
     auto rx_callback = [&](const Packet& pkt) {
         uint64_t rx_arrival_us = now_us();
         uint8_t idx = current_hop_idx.load(std::memory_order_relaxed);
+        if (idx >= num_channels) idx = 0;
 
         int8_t rssi_dbm = static_cast<int8_t>(pkt.RxAtrib.rssi[0]) - 100;
         int8_t snr_db = pkt.RxAtrib.snr[0];
@@ -394,14 +406,14 @@ int main(int argc, char* argv[]) {
             bool was_locked = is_locked.load(std::memory_order_relaxed);
             uint64_t offset_us = static_cast<uint64_t>(hb->slot_offset_ms) * 1000ULL;
 
-            // Acquisition initiale (SEARCH -> LOCKED) : cale exactement le créneau sur slot_offset_ms
-            if (!master_tx_mode && !was_locked && remote_idx < 38) {
+            if (!master_tx_mode && !was_locked && remote_idx < num_channels) {
                 current_hop_idx.store(remote_idx, std::memory_order_relaxed);
                 is_locked.store(true, std::memory_order_relaxed);
                 last_slot_start_us.store(rx_arrival_us - offset_us, std::memory_order_relaxed);
                 phase_correction_us.store(0, std::memory_order_relaxed);
                 force_wakeup_now.store(true, std::memory_order_relaxed);
-            } else if (remote_idx < 38 && (remote_idx >= local_idx || (local_idx > 30 && remote_idx < 5))) {
+            } else if (remote_idx < num_channels &&
+                       (remote_idx >= local_idx || (local_idx + 5 >= num_channels && remote_idx < 5))) {
                 current_hop_idx.store(remote_idx, std::memory_order_relaxed);
             }
 
@@ -420,7 +432,7 @@ int main(int argc, char* argv[]) {
             }
 
             std::lock_guard<std::mutex> lock(stats_mtx);
-            auto& st = channel_stats[remote_idx < 38 ? remote_idx : idx];
+            auto& st = channel_stats[remote_idx < num_channels ? remote_idx : idx];
             if (st.has_seq && hb->seq_num > st.last_seq + 1) {
                 st.missed_seq += (hb->seq_num - st.last_seq - 1);
             }
@@ -481,7 +493,7 @@ int main(int argc, char* argv[]) {
             uint32_t blacklisted_cnt = 0;
             {
                 std::lock_guard<std::mutex> lock(stats_mtx);
-                for (size_t i = 0; i < 38; ++i) {
+                for (size_t i = 0; i < num_channels; ++i) {
                     uint64_t obs = channel_stats[i].rx_packets +
                                    channel_stats[i].missed_seq +
                                    channel_stats[i].rx_corrupted;
@@ -495,6 +507,7 @@ int main(int argc, char* argv[]) {
             }
 
             uint8_t idx = current_hop_idx.load(std::memory_order_relaxed);
+            if (idx >= num_channels) idx = 0;
             uint8_t ch = hop_sequence[idx];
             int rssi = int(last_rx_rssi.load(std::memory_order_relaxed));
             int snr = int(last_rx_snr.load(std::memory_order_relaxed));
@@ -519,7 +532,7 @@ int main(int argc, char* argv[]) {
                       << " | Pertes:" << std::setw(5) << std::fixed << std::setprecision(1) << loss_pct << "%"
                       << " (Lost:" << lost_p << " Drop:" << drop_p << ")"
                       << " | SNR:" << std::setw(2) << snr << "dB"
-                      << " | Excl:" << blacklisted_cnt << "/38  " << std::flush;
+                      << " | Excl:" << blacklisted_cnt << "/" << num_channels << "  " << std::flush;
         }
     });
     std::array<uint8_t, sizeof(RadiotapTxStbcSgi) + sizeof(Ieee80211Hdr) + sizeof(HeartbeatPayload)> hb_frame{};
@@ -553,7 +566,7 @@ int main(int argc, char* argv[]) {
     std::cout << "Liaison Vidéo + FHSS active | Mode=" << (master_tx_mode ? "MAITRE_TX" : "AUTO_SYNC")
               << " | IntraDwell=" << intra_dwell_ms << "ms | Traces -> video_trace.csv\n";
 
-    // Vide la file vidéo avec lissage USB de 80 µs et modulation adaptative par bande (MCS 6 en 5G, MCS 3 en 2.4G)
+    // Vide la file vidéo avec lissage USB de 180 µs et MCS adaptatif (MCS 6 en 5G, MCS 1 en 2.4G)
     auto flush_video_queue = [&](std::chrono::steady_clock::time_point deadline) {
         if (!master_tx_mode) return;
         while (g_running.load(std::memory_order_relaxed) &&
@@ -571,13 +584,13 @@ int main(int argc, char* argv[]) {
             std::memcpy(vid_frame.data() + sizeof(RadiotapTxStbcSgi) + sizeof(Ieee80211Hdr) + sizeof(VideoChunkHeader),
                         rtp_pkt.data(), rtp_pkt.size());
 
-            vid_rtap->mcs_index = is_5ghz(active_channel) ? 6 : 3;
+            vid_rtap->mcs_index = is_5ghz(active_channel) ? 6 : 1;
             vid_dot11->seq_ctrl = static_cast<uint16_t>((vid_seq & 0x0FFF) << 4);
             size_t total_len = sizeof(RadiotapTxStbcSgi) + sizeof(Ieee80211Hdr) + sizeof(VideoChunkHeader) + rtp_pkt.size();
             radio->send_packet(vid_frame.data(), total_len);
             video_tx_pkts.fetch_add(1, std::memory_order_relaxed);
             video_tx_bytes.fetch_add(rtp_pkt.size(), std::memory_order_relaxed);
-            std::this_thread::sleep_for(std::chrono::microseconds(80));
+            std::this_thread::sleep_for(std::chrono::microseconds(180));
         }
     };
 
@@ -595,7 +608,7 @@ int main(int argc, char* argv[]) {
             }
         } else if (!master_tx_mode && is_locked.load(std::memory_order_relaxed)) {
             uint32_t missed = missed_hops.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (missed >= 38) {
+            if (missed >= num_channels) {
                 is_locked.store(false, std::memory_order_relaxed);
                 current_hop_idx.store(0, std::memory_order_relaxed);
             }
@@ -603,11 +616,11 @@ int main(int argc, char* argv[]) {
 
         uint8_t next_idx = current_hop_idx.load(std::memory_order_relaxed);
         if (is_locked.load(std::memory_order_relaxed)) {
-            next_idx = (next_idx + 1) % 38;
+            next_idx = (next_idx + 1) % num_channels;
             std::lock_guard<std::mutex> lock(stats_mtx);
-            for (int attempt = 0; attempt < 38; ++attempt) {
+            for (size_t attempt = 0; attempt < num_channels; ++attempt) {
                 if (!channel_stats[next_idx].blacklisted) break;
-                next_idx = (next_idx + 1) % 38;
+                next_idx = (next_idx + 1) % num_channels;
             }
             current_hop_idx.store(next_idx, std::memory_order_relaxed);
         }
@@ -632,24 +645,23 @@ int main(int argc, char* argv[]) {
             hb->reported_snr = last_rx_snr.load(std::memory_order_relaxed);
             hb->thermal_delta = 0;
 
-            hb_rtap->mcs_index = is_5ghz(active_channel) ? 4 : 2;
+            hb_rtap->mcs_index = is_5ghz(active_channel) ? 4 : 1;
             hb_dot11->seq_ctrl = static_cast<uint16_t>((tx_seq & 0x0FFF) << 4);
             radio->send_packet(hb_frame.data(), hb_frame.size());
         };
 
         int64_t corr = phase_correction_us.exchange(0, std::memory_order_relaxed);
         auto next_wakeup = slot_start + std::chrono::milliseconds(current_dwell) + std::chrono::microseconds(corr);
-        // Marge de garde de 8 ms avant chaque saut pour éviter les pertes en fin de créneau
         auto tx_deadline = next_wakeup - std::chrono::milliseconds(8);
 
-        uint8_t prev_idx = (next_idx == 0) ? 37 : (next_idx - 1);
+        uint8_t prev_idx = (next_idx == 0) ? static_cast<uint8_t>(num_channels - 1) : (next_idx - 1);
         uint8_t prev_ch = hop_sequence[prev_idx];
-        uint8_t prev_prev_idx = (prev_idx == 0) ? 37 : (prev_idx - 1);
+        uint8_t prev_prev_idx = (prev_idx == 0) ? static_cast<uint8_t>(num_channels - 1) : (prev_idx - 1);
         bool first_hop_in_band = !band_changed && (is_5ghz(prev_ch) != is_5ghz(hop_sequence[prev_prev_idx]));
 
         if (master_tx_mode || is_locked.load(std::memory_order_relaxed)) {
             if (band_changed) {
-                // Bascule inter-bande (580 ms) : double Heartbeat à 488 ms et 512 ms puis vidéo
+                // Bascule inter-bande (680 ms) : double Heartbeat à 488 ms et 512 ms puis vidéo
                 std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(488));
                 send_heartbeat(488);
                 std::this_thread::sleep_for(std::chrono::milliseconds(24));
@@ -699,7 +711,7 @@ int main(int argc, char* argv[]) {
               << "Paquets TX émis   : " << tot_tx << " (" << (video_tx_bytes.load() / 1024) << " Ko)\n"
               << "Paquets TX drop   : " << tot_drop << " (saturation file tampon)\n"
               << "Paquets RX reçus  : " << tot_rx << " (" << (video_rx_bytes.load() / 1024) << " Ko)\n"
-              << "Paquets RX perdus : " << tot_lost << " (pertes radio sur 38 canaux)\n";
+              << "Paquets RX perdus : " << tot_lost << " (pertes radio)\n";
 
     radio->Stop();
     radio.reset();
