@@ -4,14 +4,14 @@ g++ -std=c++20 -O3 -march=native fhss_node.cpp -I../devourer/src ../devourer/bui
 ./fhss_node rx 5600 1>/dev/null
 
 gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
-  rtpjitterbuffer latency=40 drop-on-latency=true ! rtph265depay ! h265parse ! avdec_h265 ! autovideosink sync=false
+  rtpjitterbuffer latency=350 drop-on-latency=true ! rtph265depay ! h265parse ! avdec_h265 ! autovideosink sync=false
 
 ./fhss_node tx 5600 1>/dev/null
 
 gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,format=I420,width=1280,height=720,framerate=30/1 ! \
-  x265enc tune=zerolatency speed-preset=superfast bitrate=1400 key-int-max=30 \
-  option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=2500:vbv-bufsize=300:slices=4" ! \
-  rtph265pay config-interval=1 mtu=1400 ! udpsink host=127.0.0.1 port=5600 sync=false async=false
+  x265enc tune=zerolatency speed-preset=superfast bitrate=1400 key-int-max=60 \
+  option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=1400:vbv-bufsize=350:slices=8:intra-refresh=1" ! \
+  rtph265pay config-interval=1 mtu=1200 ! udpsink host=127.0.0.1 port=5600 sync=false async=false
 
 
 FEC Reed-Solomon GF(2⁸) (6/12)
