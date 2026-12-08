@@ -48,8 +48,8 @@ constexpr std::array<uint8_t, 25> CHANNELS_5G = {
     149, 153, 157, 161, 165
 };
 
-// Durée allouée uniquement lors d'une bascule inter-bande (2.4G <-> 5G, mesurée à ~445 ms)
-constexpr uint32_t INTER_BAND_DWELL_MS = 550;
+// Durée allouée uniquement lors d'une bascule inter-bande (2.4G <-> 5G, mesurée jusqu'à ~475 ms)
+constexpr uint32_t INTER_BAND_DWELL_MS = 580;
 
 constexpr std::array<uint8_t, 4> HB_MAGIC = {'O', 'I', 'P', 'C'};
 constexpr uint8_t HB_VERSION = 1;
@@ -237,7 +237,7 @@ int main(int argc, char* argv[]) {
     radio->InitWrite(init_ch);
     radio->SetCcaMode(true);
 
-    // 3. Callback RX : verrouillage synchro et recalage de phase rapide centré sur le créneau
+    // 3. Callback RX : verrouillage synchro et recalage de phase filtré sur le créneau actif
     auto rx_callback = [&](const Packet& pkt) {
         uint64_t rx_arrival_us = now_us();
         uint8_t idx = current_hop_idx.load(std::memory_order_relaxed);
@@ -268,7 +268,7 @@ int main(int argc, char* argv[]) {
             if (hb->magic == HB_MAGIC && hb->version == HB_VERSION) {
                 heartbeat_rx_count.fetch_add(1, std::memory_order_relaxed);
 
-                // Recalage sur l'index FHSS sans reculer d'un cran sur un paquet tardif
+                // Recalage sur l'index FHSS sans reculer sur un paquet tardif
                 uint8_t remote_idx = hb->current_hop_idx;
                 uint8_t local_idx = current_hop_idx.load(std::memory_order_relaxed);
                 if (remote_idx < 38 && (remote_idx >= local_idx || (local_idx > 30 && remote_idx < 5))) {
@@ -279,14 +279,14 @@ int main(int argc, char* argv[]) {
                 uint32_t slot_dwell = active_slot_dwell_ms.load(std::memory_order_relaxed);
                 int64_t arrival_offset_us = static_cast<int64_t>(rx_arrival_us) - static_cast<int64_t>(slot_t0);
 
-                // L'émetteur émet à 45 ms (intra-bande) ou 475 ms (inter-bande)
+                // L'émetteur émet à 45 ms (intra-bande) ou 500 ms (inter-bande)
                 int64_t target_offset_us = (slot_dwell == INTER_BAND_DWELL_MS)
-                    ? 475000LL
+                    ? 500000LL
                     : 45000LL;
                 int64_t phase_err = arrival_offset_us - target_offset_us;
 
-                if (!master_tx_mode && slot_dwell != INTER_BAND_DWELL_MS) {
-                    // Correction à 80 % de l'erreur (bornée à ±35 ms) pour alignement en 1 saut
+                // Corrige la phase uniquement si le paquet appartient bien au créneau actif
+                if (!master_tx_mode && slot_dwell != INTER_BAND_DWELL_MS && remote_idx == local_idx) {
                     int64_t step = std::clamp<int64_t>((phase_err * 4) / 5, -35000, 35000);
                     phase_correction_us.store(step, std::memory_order_relaxed);
                 }
@@ -472,13 +472,11 @@ int main(int argc, char* argv[]) {
 
         if (master_tx_mode || is_locked.load(std::memory_order_relaxed)) {
             if (band_changed) {
-                // Bascule inter-bande (550 ms) : émet à 475 ms et 500 ms (après les 445 ms de retune)
-                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(475));
-                send_heartbeat();
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                // Bascule inter-bande (580 ms) : un seul Heartbeat centré à 500 ms (après les 475 ms max de retune)
+                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(500));
                 send_heartbeat();
             } else {
-                // Saut intra-bande (80 ms) : émet à 45 ms (après les 42 ms max de retune)
+                // Saut intra-bande (80 ms) : émission centrée à 45 ms
                 std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(45));
                 send_heartbeat();
             }
