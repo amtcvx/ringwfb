@@ -9,16 +9,13 @@ gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,clock-rate=9
 ./fhss_node tx 5600 1>/dev/null
 
 gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,format=I420,width=1280,height=720,framerate=30/1 ! \
-  x265enc tune=zerolatency speed-preset=superfast bitrate=2500 key-int-max=30 \
+  x265enc tune=zerolatency speed-preset=superfast bitrate=1400 key-int-max=30 \
   option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=2500:vbv-bufsize=300:slices=4" ! \
   rtph265pay config-interval=1 mtu=1400 ! udpsink host=127.0.0.1 port=5600 sync=false async=false
 
 
-FEC Reed-Solomon GF(2⁸) 8/12, FHSS sur les 38 canaux 20 MHz 2,4 GHz + 5 GHz, STBC + SGI, Heartbeat et statistiques de réparation
-*/
-
-/*
-g++ -std=c++20 -O3 -march=native fhss_node.cpp -I../devourer/src ../devourer/build/libdevourer.a $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_node
+FEC Reed-Solomon GF(2⁸) (6/12)
+FHSS sur les 38 canaux 20 MHz 2,4 GHz + 5 GHz, STBC + SGI, Heartbeat et statistiques de réparation
 */
 
 #include <iostream>
@@ -53,10 +50,10 @@ void sig_handler(int) {
     }
 }
 
-// ==================== MOTEUR FEC REED-SOLOMON GF(2^8) (K=8, N=12) ====================
+// ==================== MOTEUR FEC REED-SOLOMON GF(2^8) (K=6, N=12) ====================
 namespace fec {
-constexpr int K = 8;          // 8 paquets de données par bloc
-constexpr int N = 12;         // 12 paquets au total (4 paquets de parité)
+constexpr int K = 6;          // 6 paquets de données par bloc
+constexpr int N = 12;         // 12 paquets au total (6 paquets de parité = tolère 50% de perte)
 constexpr size_t MAX_SHARD = 1450;
 
 struct GF256 {
@@ -197,6 +194,11 @@ inline int64_t now_us() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// Identifie les 7 premiers slots (280 ms) de chaque transition de bande (IQK matériel)
+inline bool is_band_transition_guard(size_t table_idx) {
+    return (table_idx >= 25 && table_idx <= 31) || (table_idx >= 45 && table_idx <= 51);
+}
+
 libusb_device_handle* open_asus_ac56(libusb_context* ctx) {
     libusb_device** list;
     ssize_t cnt = libusb_get_device_list(ctx, &list);
@@ -251,7 +253,7 @@ int main(int argc, char* argv[]) {
         auto radio = driver.CreateRadio(handle);
         g_radio = radio.get();
 
-        // Tous les 38 canaux 20 MHz (25 en 5 GHz + 13 en 2.4 GHz) avec garde inter-bande
+        // Tous les 38 canaux 20 MHz (25 en 5 GHz + 13 en 2.4 GHz) avec 8 slots de garde inter-bande
         const std::vector<uint8_t> hop_table = {
             36, 149, 100, 52, 165, 116, 40, 132, 153, 56, 104, 157, 44,
             120, 136, 60, 161, 108, 48, 124, 140, 64, 112, 128, 144,
@@ -262,7 +264,7 @@ int main(int argc, char* argv[]) {
         constexpr int64_t SLOT_US = 40000;
 
         if (mode == "tx") {
-            // ==================== PC 1 : ÉMETTEUR + ENCODEUR FEC (8/12) ====================
+            // ==================== PC 1 : ÉMETTEUR BI-BANDE + FEC (6/12) ====================
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             bind(sock, (sockaddr*)&addr, sizeof(addr));
 
@@ -297,10 +299,12 @@ int main(int argc, char* argv[]) {
             std::thread tx_stats_printer([&]() {
                 while (running) {
                     auto ts = radio->GetTxStats();
-                    std::cerr << "\r[TX FEC 8/12] CH: " << std::setw(3) << static_cast<int>(current_ch.load())
-                              << " | Slot: " << std::setw(6) << current_slot.load()
-                              << " | Envoyés: " << std::setw(6) << ts.submitted
-                              << " | Échecs: " << std::setw(4) << ts.failed << "   " << std::flush;
+                    uint8_t ch = current_ch.load();
+                    std::cerr << "\r[TX Bi-Bande FEC 6/12] "
+                              << (ch <= 14 ? "2.4G" : "5G  ")
+                              << " CH:" << std::setw(3) << static_cast<int>(ch)
+                              << " | Envoyés:" << std::setw(6) << ts.submitted
+                              << " | Échecs:" << std::setw(4) << ts.failed << "   " << std::flush;
                     for (int i = 0; i < 20 && running; ++i)
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 }
@@ -317,7 +321,8 @@ int main(int argc, char* argv[]) {
                     int64_t elapsed_total = now_us() - t0_us;
                     uint32_t slot = static_cast<uint32_t>(elapsed_total / SLOT_US);
                     if (slot != last_slot) {
-                        uint8_t next_ch = hop_table[slot % hop_table.size()];
+                        size_t idx = slot % hop_table.size();
+                        uint8_t next_ch = hop_table[idx];
                         std::lock_guard<std::mutex> lock(usb_mutex);
                         if (next_ch != last_ch) {
                             radio->FastRetune(next_ch, true);
@@ -327,10 +332,13 @@ int main(int argc, char* argv[]) {
                         last_slot = slot;
                         current_slot.store(slot);
 
-                        hb_hdr.slot_id    = slot;
-                        hb_hdr.offset_ms  = static_cast<uint16_t>((now_us() - (t0_us + slot * SLOT_US)) / 1000);
-                        hb_hdr.global_seq = seq_counter.fetch_add(1);
-                        radio->send_packet(reinterpret_cast<uint8_t*>(&hb_hdr), sizeof(FhssHeader));
+                        // Envoie le heartbeat de synchro dès que l'IQK est terminé
+                        if (!is_band_transition_guard(idx)) {
+                            hb_hdr.slot_id    = slot;
+                            hb_hdr.offset_ms  = static_cast<uint16_t>((now_us() - (t0_us + slot * SLOT_US)) / 1000);
+                            hb_hdr.global_seq = seq_counter.fetch_add(1);
+                            radio->send_packet(reinterpret_cast<uint8_t*>(&hb_hdr), sizeof(FhssHeader));
+                        }
                     }
                     std::this_thread::sleep_for(std::chrono::microseconds(500));
                 }
@@ -386,6 +394,15 @@ int main(int argc, char* argv[]) {
                 ssize_t rtp_len = recv(sock, rtp_in, sizeof(rtp_in), 0);
                 if (!running) break;
 
+                uint32_t slot = static_cast<uint32_t>((now_us() - t0_us) / SLOT_US);
+                size_t idx = slot % hop_table.size();
+
+                // Pendant la calibration IQK inter-bande (280 ms), on n'émet pas de paquets vidéo dans le vide
+                if (is_band_transition_guard(idx)) {
+                    if (frag_count > 0) flush_fec_parity();
+                    continue;
+                }
+
                 if (rtp_len > 0 && static_cast<size_t>(rtp_len + 2) <= fec::MAX_SHARD) {
                     if (frag_count == 0) block_start_us = now_us();
 
@@ -416,7 +433,7 @@ int main(int argc, char* argv[]) {
             usb_pump.join();
 
         } else if (mode == "rx") {
-            // ==================== PC 2 : RÉCEPTEUR + DÉCODEUR FEC (8/12) ====================
+            // ==================== PC 2 : RÉCEPTEUR BI-BANDE + DÉCODEUR FEC (6/12) ====================
             inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
 
             std::atomic<bool> rx_ready{false};
@@ -553,7 +570,7 @@ int main(int argc, char* argv[]) {
 
                             while (!rx_blocks.empty()) {
                                 auto it = rx_blocks.begin();
-                                if ((t - it->second.first_seen_us) > 120000 || rx_blocks.size() > 32) {
+                                if ((t - it->second.first_seen_us) > 150000 || rx_blocks.size() > 32) {
                                     if (!it->second.completed) {
                                         for (int d = 0; d < fec::K; ++d) {
                                             if (!it->second.delivered[d]) stats_fec_unrecoverable.fetch_add(1);
@@ -620,9 +637,11 @@ int main(int argc, char* argv[]) {
                     int avg_a = (phy_cnt > 0) ? static_cast<int>(rssi_a / phy_cnt) : 0;
                     int avg_b = (phy_cnt > 0) ? static_cast<int>(rssi_b / phy_cnt) : 0;
                     double kbps = (bytes * 8.0) / 1000.0;
+                    uint8_t ch = current_ch.load();
 
                     std::cerr << "\r[" << (locked.load() ? "LOCKED" : "SCAN  ") << "] "
-                              << "CH:" << std::setw(3) << static_cast<int>(current_ch.load()) << " | "
+                              << (ch <= 14 ? "2.4G" : "5G  ")
+                              << " CH:" << std::setw(3) << static_cast<int>(ch) << " | "
                               << "Perte Radio:" << std::fixed << std::setprecision(1) << std::setw(5) << radio_loss_pct << "% | "
                               << "FEC Réparés:" << std::setw(3) << repaired << " | "
                               << "Perdus:" << std::setw(3) << unrec << " | "
