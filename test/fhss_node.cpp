@@ -50,24 +50,33 @@ enum PacketType : uint8_t {
     PKT_VIDEO_RTP = 0x02
 };
 
-// Radiotap rate-less TX_FLAGS (10B, le débit MCS3/SGI/STBC vient de SetTxMode)
-// + 802.11 Probe-Request (24B, FC=0x40 0x00 accepté sans NAK en mode monitor) + FHSS (8B)
+// Radiotap rate-less TX_FLAGS (10B, MCS3 + SGI + STBC via SetTxMode)
+// + 802.11 Probe-Request (24B, FC=0x40 0x00) + FHSS & Heartbeat (10B)
 struct __attribute__((packed)) FhssHeader {
-    uint8_t  rt[10]     = {0x00, 0x00, 0x0a, 0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x00};
+    uint8_t  rt[10]       = {0x00, 0x00, 0x0a, 0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x00};
 
-    uint8_t  fc[2]      = {0x40, 0x00}; // Mgmt Probe Request (jamais NAKé en monitor)
-    uint16_t duration   = 0;
-    uint8_t  addr1[6]   = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-    uint8_t  addr2[6]   = {0x57, 0x42, 0x75, 0x05, 0xD6, 0x00};
-    uint8_t  addr3[6]   = {0x57, 0x42, 0x75, 0x05, 0xD6, 0x00};
-    uint16_t seq_ctrl   = 0;
+    uint8_t  fc[2]        = {0x40, 0x00};
+    uint16_t duration     = 0;
+    uint8_t  addr1[6]     = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    uint8_t  addr2[6]     = {0x57, 0x42, 0x75, 0x05, 0xD6, 0x00};
+    uint8_t  addr3[6]     = {0x57, 0x42, 0x75, 0x05, 0xD6, 0x00};
+    uint16_t seq_ctrl     = 0;
 
-    uint16_t magic      = 0x4648;      // "FH"
-    uint8_t  pkt_type   = PKT_HEARTBEAT;
-    uint8_t  hop_idx    = 0;
-    uint16_t elapsed_us = 0;
-    uint16_t global_seq = 0;
+    uint16_t magic        = 0x4648;      // "FH"
+    uint8_t  pkt_type     = PKT_HEARTBEAT;
+    uint8_t  hop_idx      = 0;
+    uint16_t remaining_ms = 20;          // Temps exact restant avant le prochain saut (ms)
+    uint16_t global_seq   = 0;
 };
+
+// Calcule la durée du créneau : 25 ms intra-bande (<1 ms retune), 200 ms lors d'un changement de bande 2.4G <-> 5G
+inline int get_slot_duration_ms(const std::vector<uint8_t>& table, size_t idx) {
+    uint8_t cur_ch  = table[idx];
+    uint8_t next_ch = table[(idx + 1) % table.size()];
+    bool cur_2g  = (cur_ch <= 14);
+    bool next_2g = (next_ch <= 14);
+    return (cur_2g != next_2g) ? 200 : 25;
+}
 
 libusb_device_handle* open_asus_ac56(libusb_context* ctx) {
     libusb_device** list;
@@ -124,33 +133,34 @@ int main(int argc, char* argv[]) {
         auto radio = driver.CreateRadio(handle);
         g_radio = radio.get();
 
-        // Table complète des 38 canaux 20 MHz (2.4 GHz + 5 GHz) entrelacés
+        // Tous les 38 canaux 20 MHz (25 en 5 GHz + 13 en 2.4 GHz) regroupés par bande
+        // Minimise les commutations PLL inter-bandes tout en gardant un étalement maximal
         const std::vector<uint8_t> hop_table = {
-            36,  1,  149, 7,  100, 13, 52,  4,  165, 10,
-            116, 2,  40,  8,  132, 5,  153, 11, 56,  3,
-            104, 9,  157, 12, 44,  6,  120, 136, 60, 161,
-            108, 48, 124, 140, 64, 112, 128, 144
+            // Bloc 5 GHz (25 canaux 20 MHz)
+            36, 149, 100, 52, 165, 116, 40, 132, 153, 56, 104, 157, 44,
+            120, 136, 60, 161, 108, 48, 124, 140, 64, 112, 128, 144,
+            // Bloc 2.4 GHz (13 canaux 20 MHz)
+            1, 7, 13, 4, 10, 2, 8, 5, 11, 3, 9, 12, 6
         };
-        const int HOP_INTERVAL_MS = 20;
 
         if (mode == "tx") {
             // ==================== PC 1 : ÉMETTEUR ====================
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             bind(sock, (sockaddr*)&addr, sizeof(addr));
 
-            // 2 ms timeout -> 10 heartbeats par créneau de 20 ms pour accrochage garanti
-            timeval tv{0, 2000};
+            timeval tv{0, 2000}; // Heartbeat toutes les 2 ms si pas de vidéo
             setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
             std::mutex usb_mutex;
             std::atomic<uint8_t> current_hop{0};
             std::atomic<uint16_t> seq_counter{0};
-            auto slot_start = std::chrono::steady_clock::now();
+            auto slot_end = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(get_slot_duration_ms(hop_table, 0));
 
             radio->InitWrite(SelectedChannel{hop_table[0], 0, CHANNEL_WIDTH_20});
             radio->SetCcaMode(true);
 
-            // Configuration native TxMode : HT MCS 3 + 20 MHz + SGI + STBC (2 antennes)
+            // HT MCS 3 + 20 MHz + SGI + STBC (même flux sur les 2 antennes)
             devourer::TxMode tx_mode;
             tx_mode.mode   = devourer::TxMode::Mode::HT;
             tx_mode.ht_mcs = 3;
@@ -182,19 +192,20 @@ int main(int argc, char* argv[]) {
                 FhssHeader hb_hdr;
                 hb_hdr.pkt_type = PKT_HEARTBEAT;
                 while (running) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(HOP_INTERVAL_MS));
+                    std::this_thread::sleep_until(slot_end);
                     if (!running) break;
+
                     uint8_t next = (current_hop + 1) % hop_table.size();
+                    int next_dur = get_slot_duration_ms(hop_table, next);
 
                     std::lock_guard<std::mutex> lock(usb_mutex);
                     radio->FastRetune(hop_table[next], true);
-                    // Laisse le synthétiseur PLL se stabiliser (surtout lors du basculement 2.4G <-> 5G)
-                    std::this_thread::sleep_for(std::chrono::microseconds(1500));
-                    slot_start = std::chrono::steady_clock::now();
+                    auto now = std::chrono::steady_clock::now();
+                    slot_end = now + std::chrono::milliseconds(next_dur);
                     current_hop = next;
 
                     hb_hdr.hop_idx = next;
-                    hb_hdr.elapsed_us = 1500;
+                    hb_hdr.remaining_ms = static_cast<uint16_t>(next_dur);
                     hb_hdr.global_seq = seq_counter.fetch_add(1);
                     radio->send_packet(reinterpret_cast<uint8_t*>(&hb_hdr), sizeof(FhssHeader));
                 }
@@ -209,11 +220,11 @@ int main(int argc, char* argv[]) {
 
                 std::lock_guard<std::mutex> lock(usb_mutex);
                 auto now = std::chrono::steady_clock::now();
-                auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - slot_start).count();
+                long long rem = std::chrono::duration_cast<std::chrono::milliseconds>(slot_end - now).count();
 
                 hdr.pkt_type = (rtp_len > 0) ? PKT_VIDEO_RTP : PKT_HEARTBEAT;
                 hdr.hop_idx = current_hop.load();
-                hdr.elapsed_us = static_cast<uint16_t>(std::min<long long>(elapsed + 1500, 65535));
+                hdr.remaining_ms = static_cast<uint16_t>(std::clamp<long long>(rem, 1, 1000));
                 hdr.global_seq = seq_counter.fetch_add(1);
 
                 std::memcpy(buf.data(), &hdr, sizeof(FhssHeader));
@@ -262,16 +273,16 @@ int main(int argc, char* argv[]) {
                     uint16_t magic = 0;
                     std::memcpy(&magic, pkt.Data.data() + 24, sizeof(uint16_t));
                     if (magic == 0x4648) {
-                        uint8_t pkt_type = pkt.Data[26];
-                        uint8_t tx_hop   = pkt.Data[27];
-                        uint16_t tx_elapsed_us = 0;
-                        uint16_t seq = 0;
-                        std::memcpy(&tx_elapsed_us, pkt.Data.data() + 28, sizeof(uint16_t));
-                        std::memcpy(&seq, pkt.Data.data() + 30, sizeof(uint16_t));
+                        uint8_t  pkt_type = pkt.Data[26];
+                        uint8_t  tx_hop   = pkt.Data[27];
+                        uint16_t rem_ms   = 0;
+                        uint16_t seq      = 0;
+                        std::memcpy(&rem_ms, pkt.Data.data() + 28, sizeof(uint16_t));
+                        std::memcpy(&seq,    pkt.Data.data() + 30, sizeof(uint16_t));
 
                         if (has_last_seq) {
                             uint16_t delta = static_cast<uint16_t>(seq - last_seq);
-                            if (delta > 1 && delta < 1000) {
+                            if (delta > 1 && delta < 2000) {
                                 stats_lost_pkts.fetch_add(delta - 1);
                             }
                         }
@@ -286,8 +297,8 @@ int main(int argc, char* argv[]) {
                         }
 
                         int64_t t = now_us();
-                        int remaining_us = std::max(500, (HOP_INTERVAL_MS * 1000) - static_cast<int>(tx_elapsed_us));
-                        next_hop_us.store(t + remaining_us);
+                        int64_t rem_us = std::max<int64_t>(1000, static_cast<int64_t>(rem_ms) * 1000);
+                        next_hop_us.store(t + rem_us);
                         current_hop.store(tx_hop % hop_table.size());
                         last_rx_us.store(t);
                         locked.store(true);
@@ -310,16 +321,18 @@ int main(int argc, char* argv[]) {
                 while (running) {
                     int64_t t = now_us();
                     if (locked.load()) {
-                        if ((t - last_rx_us.load()) > 160000) {
+                        // Décrochage si silence > 350 ms (couvre même une transition inter-bande de 200 ms)
+                        if ((t - last_rx_us.load()) > 350000) {
                             locked.store(false);
                             has_last_seq = false;
                             current_hop.store(0);
                             radio->FastRetune(hop_table[0], true);
                         } else if (t >= next_hop_us.load()) {
                             uint8_t next = (current_hop.load() + 1) % hop_table.size();
+                            int next_dur = get_slot_duration_ms(hop_table, next);
                             current_hop.store(next);
                             radio->FastRetune(hop_table[next], true);
-                            next_hop_us.fetch_add(HOP_INTERVAL_MS * 1000);
+                            next_hop_us.store(now_us() + static_cast<int64_t>(next_dur) * 1000);
                         }
                     }
                     std::this_thread::sleep_for(std::chrono::microseconds(500));
