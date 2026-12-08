@@ -138,7 +138,8 @@ int main(int argc, char* argv[]) {
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             bind(sock, (sockaddr*)&addr, sizeof(addr));
 
-            timeval tv{0, 5000};
+            // 2 ms timeout -> 10 heartbeats par créneau de 20 ms pour accrochage garanti
+            timeval tv{0, 2000};
             setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
             std::mutex usb_mutex;
@@ -187,11 +188,13 @@ int main(int argc, char* argv[]) {
 
                     std::lock_guard<std::mutex> lock(usb_mutex);
                     radio->FastRetune(hop_table[next], true);
+                    // Laisse le synthétiseur PLL se stabiliser (surtout lors du basculement 2.4G <-> 5G)
+                    std::this_thread::sleep_for(std::chrono::microseconds(1500));
                     slot_start = std::chrono::steady_clock::now();
                     current_hop = next;
 
                     hb_hdr.hop_idx = next;
-                    hb_hdr.elapsed_us = 0;
+                    hb_hdr.elapsed_us = 1500;
                     hb_hdr.global_seq = seq_counter.fetch_add(1);
                     radio->send_packet(reinterpret_cast<uint8_t*>(&hb_hdr), sizeof(FhssHeader));
                 }
@@ -210,7 +213,7 @@ int main(int argc, char* argv[]) {
 
                 hdr.pkt_type = (rtp_len > 0) ? PKT_VIDEO_RTP : PKT_HEARTBEAT;
                 hdr.hop_idx = current_hop.load();
-                hdr.elapsed_us = static_cast<uint16_t>(std::min<long long>(elapsed, 65535));
+                hdr.elapsed_us = static_cast<uint16_t>(std::min<long long>(elapsed + 1500, 65535));
                 hdr.global_seq = seq_counter.fetch_add(1);
 
                 std::memcpy(buf.data(), &hdr, sizeof(FhssHeader));
