@@ -584,13 +584,13 @@ int main(int argc, char* argv[]) {
             std::memcpy(vid_frame.data() + sizeof(RadiotapTxStbcSgi) + sizeof(Ieee80211Hdr) + sizeof(VideoChunkHeader),
                         rtp_pkt.data(), rtp_pkt.size());
 
-            vid_rtap->mcs_index = is_5ghz(active_channel) ? 6 : 1;
+            vid_rtap->mcs_index = 3;
             vid_dot11->seq_ctrl = static_cast<uint16_t>((vid_seq & 0x0FFF) << 4);
             size_t total_len = sizeof(RadiotapTxStbcSgi) + sizeof(Ieee80211Hdr) + sizeof(VideoChunkHeader) + rtp_pkt.size();
             radio->send_packet(vid_frame.data(), total_len);
             video_tx_pkts.fetch_add(1, std::memory_order_relaxed);
             video_tx_bytes.fetch_add(rtp_pkt.size(), std::memory_order_relaxed);
-            std::this_thread::sleep_for(std::chrono::microseconds(180));
+            std::this_thread::sleep_for(std::chrono::microseconds(300));
         }
     };
 
