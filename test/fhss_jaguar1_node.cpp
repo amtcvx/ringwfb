@@ -1,9 +1,9 @@
 /*
 g++ -std=c++20 -O2 fhss_jaguar1_node.cpp -I../devourer/src -L../devourer/build -ldevourer $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_jaguar1_node
 
-./fhss_jaguar1_node 0x20260B0517D2 20 tx
+./fhss_jaguar1_node 0x20260B0517D2 60 tx
 
-./fhss_jaguar1_node 0x20260B0517D2 20 rx
+./fhss_jaguar1_node 0x20260B0517D2 60 rx
 
 */
 #include <algorithm>
@@ -37,19 +37,19 @@ namespace {
 constexpr uint16_t TARGET_VID = 0x0b05; // ASUS
 constexpr uint16_t TARGET_PID = 0x17d2; // USB-AC56 (RTL8812AU - jaguar1)
 
-// 13 canaux 2,4 GHz + 25 canaux 5 GHz (total = 38 canaux de 20 MHz)
+// 13 canaux 2,4 GHz + 25 canaux 5 GHz (incluant le canal 144) = 38 canaux valides
 constexpr std::array<uint8_t, 13> CHANNELS_2G = {
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13
 };
 
 constexpr std::array<uint8_t, 25> CHANNELS_5G = {
     36, 40, 44, 48, 52, 56, 60, 64,
-    100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140,
+    100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
     149, 153, 157, 161, 165
 };
 
 // Durée allouée uniquement lors d'une bascule inter-bande (2.4G <-> 5G, mesurée à ~445 ms)
-constexpr uint32_t INTER_BAND_DWELL_MS = 600;
+constexpr uint32_t INTER_BAND_DWELL_MS = 550;
 
 constexpr std::array<uint8_t, 4> HB_MAGIC = {'O', 'I', 'P', 'C'};
 constexpr uint8_t HB_VERSION = 1;
@@ -58,12 +58,12 @@ constexpr uint8_t HB_VERSION = 1;
 struct HeartbeatPayload {
     std::array<uint8_t, 4> magic;
     uint8_t version;
-    uint8_t current_hop_idx; // Index FHSS (0..37)
-    uint32_t seq_num;        // Numéro de séquence
-    uint32_t tx_tsf_low_us;  // TSF 32 bits bas de l'émetteur (µs)
-    int8_t reported_rssi;    // Télémétrie RSSI retour
-    int8_t reported_snr;     // Télémétrie SNR retour
-    int8_t thermal_delta;    // Dérive thermique PA
+    uint8_t current_hop_idx;
+    uint32_t seq_num;
+    uint32_t tx_tsf_low_us;
+    int8_t reported_rssi;
+    int8_t reported_snr;
+    int8_t thermal_delta;
 };
 
 struct RadiotapTxStbcSgi {
@@ -112,8 +112,6 @@ bool is_5ghz(uint8_t ch) {
     return ch >= 36;
 }
 
-// Regroupe les 38 canaux par blocs de bande (ex: 9x 5G, 5x 2.4G, 8x 5G, 4x 2.4G, 8x 5G, 4x 2.4G)
-// Réduit les bascules lentes 2.4G <-> 5G à seulement 6 transitions par cycle de 38 sauts.
 std::array<uint8_t, 38> build_band_grouped_sequence(uint64_t seed) {
     std::array<uint8_t, 13> pool_2g = CHANNELS_2G;
     std::array<uint8_t, 25> pool_5g = CHANNELS_5G;
@@ -144,15 +142,13 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
-    // Arguments : <graine_fhss> <intra_dwell_ms> <mode: tx|rx>
-    // Recommandé : intra_dwell_ms = 90 à 120 ms (FastRetune intra-bande = ~42 ms)
+    // Défaut recommandé : intra_dwell_ms = 60 ms (FastRetune intra-bande < 1,2 ms)
     uint64_t hop_seed = (argc > 1) ? std::stoull(argv[1], nullptr, 0) : 0x20260B0517D2ULL;
-    uint32_t intra_dwell_ms = (argc > 2) ? static_cast<uint32_t>(std::stoul(argv[2])) : 100;
+    uint32_t intra_dwell_ms = (argc > 2) ? static_cast<uint32_t>(std::stoul(argv[2])) : 60;
     bool master_tx_mode = (argc > 3 && std::string(argv[3]) == "tx");
 
     auto hop_sequence = build_band_grouped_sequence(hop_seed);
 
-    // 1. Ouverture USB directe de l'adaptateur 0b05:17d2 (ASUS USB-AC56 / RTL8812AU)
     libusb_context* usb_ctx = nullptr;
     if (libusb_init(&usb_ctx) < 0) {
         std::cerr << "[ERREUR] Échec de libusb_init.\n";
@@ -176,7 +172,6 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // 2. Configuration DeviceConfig optimisée pour la synchro FHSS
     auto logger = std::make_shared<Logger>();
     logger->set_level(Logger::Level::Warn);
 
@@ -236,7 +231,7 @@ int main(int argc, char* argv[]) {
     radio->InitWrite(init_ch);
     radio->SetCcaMode(true);
 
-    // 3. Callback RX : verrouillage synchro et calcul d'erreur de phase centré sur le créneau
+    // 3. Callback RX : verrouillage synchro et calcul d'erreur de phase sans à-coup
     auto rx_callback = [&](const Packet& pkt) {
         uint64_t rx_arrival_us = now_us();
         uint8_t idx = current_hop_idx.load(std::memory_order_relaxed);
@@ -272,15 +267,20 @@ int main(int argc, char* argv[]) {
                     current_hop_idx.store(remote_idx, std::memory_order_relaxed);
                 }
 
-                // Cible : réception au milieu de la fenêtre utile (après retune)
                 uint64_t slot_t0 = last_slot_start_us.load(std::memory_order_relaxed);
                 uint32_t slot_dwell = active_slot_dwell_ms.load(std::memory_order_relaxed);
                 int64_t arrival_offset_us = static_cast<int64_t>(rx_arrival_us) - static_cast<int64_t>(slot_t0);
-                int64_t target_center_us = static_cast<int64_t>(slot_dwell * 1000) / 2;
-                int64_t phase_err = arrival_offset_us - target_center_us;
 
-                if (!master_tx_mode && std::abs(phase_err) < static_cast<int64_t>(slot_dwell * 1000)) {
-                    phase_correction_us.store(phase_err / 2, std::memory_order_relaxed);
+                // Sur un créneau intra-bande, le TX envoie juste après son retune (~1,5 ms).
+                // On vise une arrivée autour de 15 % du créneau (ex. 9 ms sur 60 ms) avec correction bornée à ±5 ms.
+                int64_t target_offset_us = (slot_dwell == INTER_BAND_DWELL_MS)
+                    ? 460000LL
+                    : static_cast<int64_t>(slot_dwell * 150);
+                int64_t phase_err = arrival_offset_us - target_offset_us;
+
+                if (!master_tx_mode && slot_dwell != INTER_BAND_DWELL_MS) {
+                    int64_t step = std::clamp<int64_t>(phase_err / 4, -5000, 5000);
+                    phase_correction_us.store(step, std::memory_order_relaxed);
                 }
 
                 int32_t tsf_delta = 0;
@@ -436,10 +436,22 @@ int main(int argc, char* argv[]) {
                        << tx_seq << "\n";
         }
 
-        uint32_t now_tsf_low = 0;
-        try {
-            now_tsf_low = static_cast<uint32_t>(radio->ReadTsf() & 0xFFFFFFFFULL);
-        } catch (...) {}
+        auto send_heartbeat = [&]() {
+            uint32_t now_tsf_low = 0;
+            try {
+                now_tsf_low = static_cast<uint32_t>(radio->ReadTsf() & 0xFFFFFFFFULL);
+            } catch (...) {}
+
+            hb->current_hop_idx = next_idx;
+            hb->seq_num = ++tx_seq;
+            hb->tx_tsf_low_us = now_tsf_low;
+            hb->reported_rssi = last_rx_rssi.load(std::memory_order_relaxed);
+            hb->reported_snr = last_rx_snr.load(std::memory_order_relaxed);
+            hb->thermal_delta = cached_thermal_delta.load(std::memory_order_relaxed);
+
+            dot11->seq_ctrl = static_cast<uint16_t>((tx_seq & 0x0FFF) << 4);
+            radio->send_packet(tx_frame.data(), tx_frame.size());
+        };
 
         if ((tx_seq % 50) == 0) {
             auto thermal = radio->GetThermalStatus();
@@ -450,17 +462,14 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Envoi du Heartbeat en milieu de fenêtre utile (après le retune des deux côtés)
         if (master_tx_mode || is_locked.load(std::memory_order_relaxed)) {
-            hb->current_hop_idx = next_idx;
-            hb->seq_num = ++tx_seq;
-            hb->tx_tsf_low_us = now_tsf_low;
-            hb->reported_rssi = last_rx_rssi.load(std::memory_order_relaxed);
-            hb->reported_snr = last_rx_snr.load(std::memory_order_relaxed);
-            hb->thermal_delta = cached_thermal_delta.load(std::memory_order_relaxed);
-
-            dot11->seq_ctrl = static_cast<uint16_t>((tx_seq & 0x0FFF) << 4);
-            radio->send_packet(tx_frame.data(), tx_frame.size());
+            send_heartbeat();
+            // Sur une bascule inter-bande (550 ms), envoie un second Heartbeat 50 ms plus tard
+            // pour garantir le verrouillage même si un des deux adaptateurs a retuné plus lentement.
+            if (band_changed) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                send_heartbeat();
+            }
         }
 
         int64_t corr = phase_correction_us.exchange(0, std::memory_order_relaxed);
