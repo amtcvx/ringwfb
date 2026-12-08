@@ -623,31 +623,17 @@ int main(int argc, char* argv[]) {
             active_channel = target_ch;
         }
         auto send_heartbeat = [&](uint16_t offset_ms) {
-            uint32_t now_tsf_low = 0;
-            try {
-                now_tsf_low = static_cast<uint32_t>(radio->ReadTsf() & 0xFFFFFFFFULL);
-            } catch (...) {}
-
             hb->current_hop_idx = next_idx;
             hb->slot_offset_ms = offset_ms;
             hb->seq_num = ++tx_seq;
-            hb->tx_tsf_low_us = now_tsf_low;
+            hb->tx_tsf_low_us = static_cast<uint32_t>(now_us() & 0xFFFFFFFFULL);
             hb->reported_rssi = last_rx_rssi.load(std::memory_order_relaxed);
             hb->reported_snr = last_rx_snr.load(std::memory_order_relaxed);
-            hb->thermal_delta = cached_thermal_delta.load(std::memory_order_relaxed);
+            hb->thermal_delta = 0;
 
             hb_dot11->seq_ctrl = static_cast<uint16_t>((tx_seq & 0x0FFF) << 4);
             radio->send_packet(hb_frame.data(), hb_frame.size());
         };
-
-        if ((tx_seq % 50) == 0) {
-            auto thermal = radio->GetThermalStatus();
-            if (thermal.valid) {
-                cached_thermal_delta.store(
-                    static_cast<int8_t>(thermal.raw - thermal.baseline),
-                    std::memory_order_relaxed);
-            }
-        }
 
         int64_t corr = phase_correction_us.exchange(0, std::memory_order_relaxed);
         auto next_wakeup = slot_start + std::chrono::milliseconds(current_dwell) + std::chrono::microseconds(corr);
@@ -661,25 +647,21 @@ int main(int argc, char* argv[]) {
 
         if (master_tx_mode || is_locked.load(std::memory_order_relaxed)) {
             if (band_changed) {
-                // Bascule inter-bande (580 ms) : Heartbeats à 488 ms et 512 ms puis vidéo
+                // Bascule inter-bande (580 ms) : double Heartbeat à 488 ms et 512 ms puis vidéo
                 std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(488));
                 send_heartbeat(488);
                 std::this_thread::sleep_for(std::chrono::milliseconds(24));
                 send_heartbeat(512);
                 flush_video_queue(tx_deadline);
             } else if (first_hop_in_band) {
-                // 1er saut post-bande (retune ~43 ms) : Heartbeats à 46 ms et 58 ms puis vidéo
+                // 1er saut post-bande (retune ~43 ms) : Heartbeat à 46 ms puis vidéo
                 std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(46));
                 send_heartbeat(46);
-                std::this_thread::sleep_for(std::chrono::milliseconds(12));
-                send_heartbeat(58);
                 flush_video_queue(tx_deadline);
             } else {
-                // Saut intra-bande rapide : Heartbeats prioritaires à 10 ms et 22 ms puis vidéo continue
-                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(10));
-                send_heartbeat(10);
-                std::this_thread::sleep_for(std::chrono::milliseconds(12));
-                send_heartbeat(22);
+                // Saut intra-bande rapide : Heartbeat prioritaire à 6 ms puis vidéo continue
+                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(6));
+                send_heartbeat(6);
                 flush_video_queue(tx_deadline);
             }
         }
