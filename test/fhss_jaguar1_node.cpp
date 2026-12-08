@@ -65,7 +65,7 @@ constexpr uint16_t TARGET_PID = 0x17d2; // USB-AC56 (RTL8812AU - jaguar1)
 
 constexpr uint16_t VIDEO_UDP_PORT = 5000;
 constexpr size_t MAX_UDP_PAYLOAD = 1460;
-constexpr size_t MAX_TX_QUEUE_PACKETS = 300; // Absorbe les bascules de 480 ms à 3 Mbps sans drop
+constexpr size_t MAX_TX_QUEUE_PACKETS = 300; // Absorbe les bascules de 480 ms sans drop
 
 // 13 canaux 2,4 GHz + 25 canaux 5 GHz (incluant le canal 144) = 38 canaux valides
 constexpr std::array<uint8_t, 13> CHANNELS_2G = {
@@ -191,7 +191,7 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
-    // Défaut recommandé : intra_dwell_ms = 110 ms pour débit vidéo continu
+    // Défaut recommandé : intra_dwell_ms = 110 ms
     uint64_t hop_seed = (argc > 1) ? std::stoull(argv[1], nullptr, 0) : 0x20260B0517D2ULL;
     uint32_t intra_dwell_ms = (argc > 2) ? static_cast<uint32_t>(std::stoul(argv[2])) : 110;
     bool master_tx_mode = (argc > 3 && std::string(argv[3]) == "tx");
@@ -392,10 +392,11 @@ int main(int argc, char* argv[]) {
             uint8_t local_idx = current_hop_idx.load(std::memory_order_relaxed);
             bool was_locked = is_locked.load(std::memory_order_relaxed);
 
+            // Acquisition initiale (SEARCH -> LOCKED) calibrée sur l'émission prioritaire à 16 ms
             if (!master_tx_mode && !was_locked && remote_idx < 38) {
                 current_hop_idx.store(remote_idx, std::memory_order_relaxed);
                 is_locked.store(true, std::memory_order_relaxed);
-                last_slot_start_us.store(rx_arrival_us - 58000ULL, std::memory_order_relaxed);
+                last_slot_start_us.store(rx_arrival_us - 16000ULL, std::memory_order_relaxed);
                 phase_correction_us.store(0, std::memory_order_relaxed);
                 force_wakeup_now.store(true, std::memory_order_relaxed);
             } else if (remote_idx < 38 && (remote_idx >= local_idx || (local_idx > 30 && remote_idx < 5))) {
@@ -405,7 +406,7 @@ int main(int argc, char* argv[]) {
             uint64_t slot_t0 = last_slot_start_us.load(std::memory_order_relaxed);
             uint32_t slot_dwell = active_slot_dwell_ms.load(std::memory_order_relaxed);
             int64_t arrival_offset_us = static_cast<int64_t>(rx_arrival_us) - static_cast<int64_t>(slot_t0);
-            int64_t target_offset_us = (slot_dwell == INTER_BAND_DWELL_MS) ? 502000LL : 58000LL;
+            int64_t target_offset_us = (slot_dwell == INTER_BAND_DWELL_MS) ? 500000LL : 16000LL;
             int64_t phase_err = was_locked ? (arrival_offset_us - target_offset_us) : 0;
 
             if (!master_tx_mode && was_locked && remote_idx == local_idx && std::abs(phase_err) < 8000) {
@@ -552,6 +553,7 @@ int main(int argc, char* argv[]) {
     std::cout << "Liaison Vidéo + FHSS active | Mode=" << (master_tx_mode ? "MAITRE_TX" : "AUTO_SYNC")
               << " | IntraDwell=" << intra_dwell_ms << "ms | Traces -> video_trace.csv\n";
 
+    // Vide la file vidéo avec lissage USB de 250 µs par paquet pour éviter toute saturation TX
     auto flush_video_queue = [&](std::chrono::steady_clock::time_point deadline) {
         if (!master_tx_mode) return;
         while (g_running.load(std::memory_order_relaxed) &&
@@ -574,6 +576,7 @@ int main(int argc, char* argv[]) {
             radio->send_packet(vid_frame.data(), total_len);
             video_tx_pkts.fetch_add(1, std::memory_order_relaxed);
             video_tx_bytes.fetch_add(rtp_pkt.size(), std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::microseconds(250));
         }
     };
 
@@ -649,7 +652,6 @@ int main(int argc, char* argv[]) {
         auto next_wakeup = slot_start + std::chrono::milliseconds(current_dwell) + std::chrono::microseconds(corr);
         auto tx_deadline = next_wakeup - std::chrono::milliseconds(4);
 
-        // Détecte le 1er saut intra-bande après un changement de bande (retune ~43 ms)
         uint8_t prev_idx = (next_idx == 0) ? 37 : (next_idx - 1);
         uint8_t prev_ch = hop_sequence[prev_idx];
         uint8_t prev_prev_idx = (prev_idx == 0) ? 37 : (prev_idx - 1);
@@ -657,25 +659,24 @@ int main(int argc, char* argv[]) {
 
         if (master_tx_mode || is_locked.load(std::memory_order_relaxed)) {
             if (band_changed) {
-                // Bascule inter-bande (580 ms) : attend 485 ms puis vide vidéo + double HB
-                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(485));
+                // Bascule inter-bande (580 ms) : Heartbeats à 488 ms et 512 ms puis vidéo
+                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(488));
                 send_heartbeat();
-                flush_video_queue(slot_start + std::chrono::milliseconds(515));
+                std::this_thread::sleep_for(std::chrono::milliseconds(24));
                 send_heartbeat();
                 flush_video_queue(tx_deadline);
             } else if (first_hop_in_band) {
-                // 1er saut post-bande (retune ~43 ms) : attend 46 ms puis vide vidéo + double HB
+                // 1er saut post-bande (retune ~43 ms) : Heartbeats à 46 ms et 58 ms puis vidéo
                 std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(46));
                 send_heartbeat();
-                flush_video_queue(slot_start + std::chrono::milliseconds(64));
+                std::this_thread::sleep_for(std::chrono::milliseconds(12));
                 send_heartbeat();
                 flush_video_queue(tx_deadline);
             } else {
-                // Saut intra-bande rapide (retune ~0,5 ms) : vidéo immédiate dès +3 ms
-                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(3));
-                flush_video_queue(slot_start + std::chrono::milliseconds(52));
+                // Saut intra-bande rapide : Heartbeats prioritaires à 10 ms et 22 ms puis vidéo continue
+                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(10));
                 send_heartbeat();
-                flush_video_queue(slot_start + std::chrono::milliseconds(64));
+                std::this_thread::sleep_for(std::chrono::milliseconds(12));
                 send_heartbeat();
                 flush_video_queue(tx_deadline);
             }
@@ -684,7 +685,7 @@ int main(int argc, char* argv[]) {
         while (g_running.load(std::memory_order_relaxed) &&
                std::chrono::steady_clock::now() < next_wakeup) {
             if (force_wakeup_now.exchange(false, std::memory_order_relaxed)) {
-                uint32_t remaining_ms = (intra_dwell_ms > 58) ? (intra_dwell_ms - 58) : 32;
+                uint32_t remaining_ms = (intra_dwell_ms > 16) ? (intra_dwell_ms - 16) : 32;
                 next_wakeup = std::chrono::steady_clock::now() + std::chrono::milliseconds(remaining_ms);
             }
             std::this_thread::sleep_for(std::chrono::microseconds(500));
