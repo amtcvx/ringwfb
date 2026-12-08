@@ -13,11 +13,19 @@ gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,format=I420,width=1280,he
   option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=2500:vbv-bufsize=300:slices=4" ! \
   rtph265pay config-interval=1 mtu=1400 ! udpsink host=127.0.0.1 port=5600 sync=false async=false
 
+
+FEC Reed-Solomon GF(2⁸) 8/12, FHSS sur les 38 canaux 20 MHz 2,4 GHz + 5 GHz, STBC + SGI, Heartbeat et statistiques de réparation
+*/
+
+/*
+g++ -std=c++20 -O3 -march=native fhss_node.cpp -I../devourer/src ../devourer/build/libdevourer.a $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_node
 */
 
 #include <iostream>
 #include <iomanip>
 #include <vector>
+#include <array>
+#include <map>
 #include <cstring>
 #include <csignal>
 #include <atomic>
@@ -45,12 +53,126 @@ void sig_handler(int) {
     }
 }
 
-enum PacketType : uint8_t {
-    PKT_HEARTBEAT = 0x01,
-    PKT_VIDEO_RTP = 0x02
+// ==================== MOTEUR FEC REED-SOLOMON GF(2^8) (K=8, N=12) ====================
+namespace fec {
+constexpr int K = 8;          // 8 paquets de données par bloc
+constexpr int N = 12;         // 12 paquets au total (4 paquets de parité)
+constexpr size_t MAX_SHARD = 1450;
+
+struct GF256 {
+    uint8_t exp[512]{};
+    uint8_t log[256]{};
+    uint8_t parity_matrix[N - K][K]{};
+
+    constexpr GF256() {
+        uint16_t x = 1;
+        for (int i = 0; i < 255; ++i) {
+            exp[i] = static_cast<uint8_t>(x);
+            exp[i + 255] = static_cast<uint8_t>(x);
+            log[x] = static_cast<uint8_t>(i);
+            x <<= 1;
+            if (x & 0x100) x ^= 0x11d;
+        }
+        log[0] = 0;
+        for (int r = 0; r < (N - K); ++r) {
+            for (int c = 0; c < K; ++c) {
+                uint8_t denom = static_cast<uint8_t>((K + r) ^ c);
+                parity_matrix[r][c] = exp[255 - log[denom]];
+            }
+        }
+    }
+
+    constexpr uint8_t mul(uint8_t a, uint8_t b) const {
+        if (a == 0 || b == 0) return 0;
+        return exp[log[a] + log[b]];
+    }
+
+    constexpr uint8_t inv(uint8_t a) const {
+        return exp[255 - log[a]];
+    }
 };
 
-// Radiotap rate-less TX_FLAGS (10B) + 802.11 Probe-Request (24B) + Grille FHSS absolue (12B)
+constexpr GF256 gf{};
+
+inline void mul_acc(uint8_t* dst, const uint8_t* src, uint8_t coeff, size_t len) {
+    if (coeff == 0) return;
+    if (coeff == 1) {
+        for (size_t i = 0; i < len; ++i) dst[i] ^= src[i];
+        return;
+    }
+    const uint8_t log_c = gf.log[coeff];
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t s = src[i];
+        if (s != 0) dst[i] ^= gf.exp[gf.log[s] + log_c];
+    }
+}
+inline bool decode_block(uint8_t shards[N][MAX_SHARD], const bool present[N], size_t shard_len) {
+    int idx[K];
+    int count = 0;
+    for (int i = 0; i < N && count < K; ++i) {
+        if (present[i]) idx[count++] = i;
+    }
+    if (count < K) return false;
+
+    bool all_data_ok = true;
+    for (int i = 0; i < K; ++i) {
+        if (!present[i]) { all_data_ok = false; break; }
+    }
+    if (all_data_ok) return true;
+
+    uint8_t mat[K][K]{};
+    uint8_t inv_mat[K][K]{};
+    for (int r = 0; r < K; ++r) {
+        inv_mat[r][r] = 1;
+        int s = idx[r];
+        if (s < K) {
+            mat[r][s] = 1;
+        } else {
+            for (int c = 0; c < K; ++c) mat[r][c] = gf.parity_matrix[s - K][c];
+        }
+    }
+
+    for (int col = 0; col < K; ++col) {
+        int pivot = col;
+        while (pivot < K && mat[pivot][col] == 0) ++pivot;
+        if (pivot == K) return false;
+        if (pivot != col) {
+            for (int c = 0; c < K; ++c) {
+                std::swap(mat[col][c], mat[pivot][c]);
+                std::swap(inv_mat[col][c], inv_mat[pivot][c]);
+            }
+        }
+        uint8_t scale = gf.inv(mat[col][col]);
+        for (int c = 0; c < K; ++c) {
+            mat[col][c] = gf.mul(mat[col][c], scale);
+            inv_mat[col][c] = gf.mul(inv_mat[col][c], scale);
+        }
+        for (int r = 0; r < K; ++r) {
+            if (r == col || mat[r][col] == 0) continue;
+            uint8_t factor = mat[r][col];
+            for (int c = 0; c < K; ++c) {
+                mat[r][c] ^= gf.mul(factor, mat[col][c]);
+                inv_mat[r][c] ^= gf.mul(factor, inv_mat[col][c]);
+            }
+        }
+    }
+
+    for (int d = 0; d < K; ++d) {
+        if (present[d]) continue;
+        std::memset(shards[d], 0, shard_len);
+        for (int r = 0; r < K; ++r) {
+            mul_acc(shards[d], shards[idx[r]], inv_mat[d][r], shard_len);
+        }
+    }
+    return true;
+}
+} // namespace fec
+
+enum PacketType : uint8_t {
+    PKT_HEARTBEAT = 0x01,
+    PKT_VIDEO_FEC = 0x03
+};
+
 struct __attribute__((packed)) FhssHeader {
     uint8_t  rt[10]        = {0x00, 0x00, 0x0a, 0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x00};
 
@@ -63,10 +185,11 @@ struct __attribute__((packed)) FhssHeader {
 
     uint16_t magic         = 0x4648;      // "FH"
     uint8_t  pkt_type      = PKT_HEARTBEAT;
-    uint8_t  reserved      = 0;
-    uint32_t slot_id       = 0;           // Numéro de créneau absolu depuis le démarrage TX
-    uint16_t offset_ms     = 0;           // Millisecondes écoulées dans ce slot_id
-    uint16_t global_seq    = 0;           // Compteur de séquence pour calcul de perte (%)
+    uint8_t  frag_idx      = 0;
+    uint32_t slot_id       = 0;
+    uint16_t offset_ms     = 0;
+    uint16_t global_seq    = 0;
+    uint32_t block_id      = 0;
 };
 
 inline int64_t now_us() {
@@ -94,7 +217,6 @@ libusb_device_handle* open_asus_ac56(libusb_context* ctx) {
     libusb_free_device_list(list, 1);
     return handle;
 }
-
 int main(int argc, char* argv[]) {
     if (argc < 3) {
         std::cerr << "Usage: " << argv[0] << " <tx|rx> <udp_port>\n";
@@ -129,25 +251,18 @@ int main(int argc, char* argv[]) {
         auto radio = driver.CreateRadio(handle);
         g_radio = radio.get();
 
-        // Tous les 38 canaux 20 MHz (25 en 5 GHz + 13 en 2.4 GHz)
-        // Note : on répète le canal de transition inter-bande (144 et 1) 8 fois dans la grille
-        // de 40 ms afin que chaque slot_id ait une durée STRICTEMENT CONSTANTE (40 ms) !
-        // Ainsi slot_id = (t - t0) / 40ms est une division exacte sans dérive possible.
+        // Tous les 38 canaux 20 MHz (25 en 5 GHz + 13 en 2.4 GHz) avec garde inter-bande
         const std::vector<uint8_t> hop_table = {
-            // Bloc 5 GHz (25 canaux)
             36, 149, 100, 52, 165, 116, 40, 132, 153, 56, 104, 157, 44,
             120, 136, 60, 161, 108, 48, 124, 140, 64, 112, 128, 144,
-            // Transition 5 GHz -> 2.4 GHz : 8 slots de 40 ms = 320 ms alloués au canal 1 (IQK)
             1, 1, 1, 1, 1, 1, 1, 1,
-            // Bloc 2.4 GHz (12 autres canaux)
             7, 13, 4, 10, 2, 8, 5, 11, 3, 9, 12, 6,
-            // Transition 2.4 GHz -> 5 GHz : 8 slots de 40 ms = 320 ms alloués au canal 36 (IQK + Synchro)
             36, 36, 36, 36, 36, 36, 36, 36
         };
-        constexpr int64_t SLOT_US = 40000; // Grille fixe de 40 ms par slot_id
+        constexpr int64_t SLOT_US = 40000;
 
         if (mode == "tx") {
-            // ==================== PC 1 : ÉMETTEUR ====================
+            // ==================== PC 1 : ÉMETTEUR + ENCODEUR FEC (8/12) ====================
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             bind(sock, (sockaddr*)&addr, sizeof(addr));
 
@@ -182,7 +297,7 @@ int main(int argc, char* argv[]) {
             std::thread tx_stats_printer([&]() {
                 while (running) {
                     auto ts = radio->GetTxStats();
-                    std::cerr << "\r[TX] CH: " << std::setw(3) << static_cast<int>(current_ch.load())
+                    std::cerr << "\r[TX FEC 8/12] CH: " << std::setw(3) << static_cast<int>(current_ch.load())
                               << " | Slot: " << std::setw(6) << current_slot.load()
                               << " | Envoyés: " << std::setw(6) << ts.submitted
                               << " | Échecs: " << std::setw(4) << ts.failed << "   " << std::flush;
@@ -220,45 +335,101 @@ int main(int argc, char* argv[]) {
                     std::this_thread::sleep_for(std::chrono::microseconds(500));
                 }
             });
+            uint8_t fec_block[fec::N][fec::MAX_SHARD]{};
+            size_t  block_max_len = 0;
+            int     frag_count = 0;
+            uint32_t block_id = 0;
+            int64_t block_start_us = now_us();
 
-            std::vector<uint8_t> buf(2048);
-            FhssHeader hdr;
-
-            while (running) {
-                ssize_t rtp_len = recv(sock, buf.data() + sizeof(FhssHeader), 1500, 0);
-                if (!running) break;
-
-                std::lock_guard<std::mutex> lock(usb_mutex);
+            auto send_radio_pkt = [&](uint8_t type, uint8_t f_idx, uint32_t b_id, const uint8_t* payload, size_t len) {
+                std::vector<uint8_t> pkt(sizeof(FhssHeader) + len);
                 int64_t t = now_us();
                 uint32_t slot = static_cast<uint32_t>((t - t0_us) / SLOT_US);
                 int64_t off_ms = std::max<int64_t>(0, (t - (t0_us + slot * SLOT_US)) / 1000);
 
-                hdr.pkt_type   = (rtp_len > 0) ? PKT_VIDEO_RTP : PKT_HEARTBEAT;
+                FhssHeader hdr;
+                hdr.pkt_type   = type;
+                hdr.frag_idx   = f_idx;
                 hdr.slot_id    = slot;
                 hdr.offset_ms  = static_cast<uint16_t>(off_ms);
                 hdr.global_seq = seq_counter.fetch_add(1);
+                hdr.block_id   = b_id;
 
-                std::memcpy(buf.data(), &hdr, sizeof(FhssHeader));
-                size_t total_len = sizeof(FhssHeader) + (rtp_len > 0 ? rtp_len : 0);
-                radio->send_packet(buf.data(), total_len);
+                std::memcpy(pkt.data(), &hdr, sizeof(FhssHeader));
+                if (len > 0 && payload) std::memcpy(pkt.data() + sizeof(FhssHeader), payload, len);
+
+                std::lock_guard<std::mutex> lock(usb_mutex);
+                radio->send_packet(pkt.data(), pkt.size());
+            };
+
+            auto flush_fec_parity = [&]() {
+                if (frag_count == 0) return;
+                while (frag_count < fec::K) {
+                    std::memset(fec_block[frag_count], 0, block_max_len);
+                    ++frag_count;
+                }
+                for (int p = 0; p < (fec::N - fec::K); ++p) {
+                    std::memset(fec_block[fec::K + p], 0, block_max_len);
+                    for (int d = 0; d < fec::K; ++d) {
+                        fec::mul_acc(fec_block[fec::K + p], fec_block[d], fec::gf.parity_matrix[p][d], block_max_len);
+                    }
+                    send_radio_pkt(PKT_VIDEO_FEC, static_cast<uint8_t>(fec::K + p), block_id,
+                                   fec_block[fec::K + p], block_max_len);
+                }
+                ++block_id;
+                frag_count = 0;
+                block_max_len = 0;
+            };
+
+            uint8_t rtp_in[1500];
+            while (running) {
+                ssize_t rtp_len = recv(sock, rtp_in, sizeof(rtp_in), 0);
+                if (!running) break;
+
+                if (rtp_len > 0 && static_cast<size_t>(rtp_len + 2) <= fec::MAX_SHARD) {
+                    if (frag_count == 0) block_start_us = now_us();
+
+                    uint16_t u16_len = static_cast<uint16_t>(rtp_len);
+                    size_t shard_sz = static_cast<size_t>(rtp_len) + 2;
+                    std::memset(fec_block[frag_count], 0, fec::MAX_SHARD);
+                    std::memcpy(fec_block[frag_count], &u16_len, 2);
+                    std::memcpy(fec_block[frag_count] + 2, rtp_in, rtp_len);
+                    block_max_len = std::max(block_max_len, shard_sz);
+
+                    send_radio_pkt(PKT_VIDEO_FEC, static_cast<uint8_t>(frag_count), block_id,
+                                   fec_block[frag_count], shard_sz);
+                    ++frag_count;
+
+                    if (frag_count == fec::K) {
+                        flush_fec_parity();
+                    }
+                } else {
+                    if (frag_count > 0 && (now_us() - block_start_us) > 15000) {
+                        flush_fec_parity();
+                    } else {
+                        send_radio_pkt(PKT_HEARTBEAT, 0, block_id, nullptr, 0);
+                    }
+                }
             }
             hopper.join();
             tx_stats_printer.join();
             usb_pump.join();
 
         } else if (mode == "rx") {
-            // ==================== PC 2 : RÉCEPTEUR ====================
+            // ==================== PC 2 : RÉCEPTEUR + DÉCODEUR FEC (8/12) ====================
             inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
 
             std::atomic<bool> rx_ready{false};
             std::atomic<bool> locked{false};
             std::atomic<uint8_t> current_ch{hop_table[0]};
             std::atomic<int64_t> last_rx_us{0};
-            std::atomic<int64_t> est_tx_t0_us{0}; // Origine temporelle reconstituée de l'émetteur
+            std::atomic<int64_t> est_tx_t0_us{0};
 
             std::atomic<uint64_t> stats_raw_pkts{0};
             std::atomic<uint64_t> stats_rx_pkts{0};
             std::atomic<uint64_t> stats_lost_pkts{0};
+            std::atomic<uint64_t> stats_fec_repaired{0};
+            std::atomic<uint64_t> stats_fec_unrecoverable{0};
             std::atomic<uint64_t> stats_video_bytes{0};
             std::atomic<uint64_t> stats_rssi_a_sum{0};
             std::atomic<uint64_t> stats_rssi_b_sum{0};
@@ -267,6 +438,29 @@ int main(int argc, char* argv[]) {
             bool has_last_seq = false;
             uint16_t last_seq = 0;
 
+            struct RxFecBlock {
+                uint8_t  shards[fec::N][fec::MAX_SHARD]{};
+                bool     present[fec::N]{};
+                bool     delivered[fec::K]{};
+                int      count = 0;
+                size_t   max_len = 0;
+                bool     completed = false;
+                int64_t  first_seen_us = 0;
+            };
+            std::map<uint32_t, RxFecBlock> rx_blocks;
+            uint32_t last_retired_block = 0;
+            bool has_retired_block = false;
+
+            auto deliver_shard = [&](RxFecBlock& blk, int d) {
+                if (blk.delivered[d]) return;
+                blk.delivered[d] = true;
+                uint16_t orig_len = 0;
+                std::memcpy(&orig_len, blk.shards[d], 2);
+                if (orig_len > 0 && orig_len <= 1450) {
+                    stats_video_bytes.fetch_add(orig_len);
+                    sendto(sock, blk.shards[d] + 2, orig_len, 0, (sockaddr*)&addr, sizeof(addr));
+                }
+            };
             auto on_packet = [&](const Packet& pkt) {
                 rx_ready.store(true);
                 if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX)
@@ -274,19 +468,23 @@ int main(int argc, char* argv[]) {
                 stats_raw_pkts.fetch_add(1);
 
                 const size_t fcs_len = pkt.RxAtrib.fcs_present ? 4 : 0;
-                const size_t rx_hdr_len = 24 + 12; // 802.11 (24B) + FHSS (12B)
+                const size_t rx_hdr_len = 24 + 16;
 
                 if (pkt.Data.size() >= rx_hdr_len + fcs_len && !pkt.RxAtrib.crc_err) {
                     uint16_t magic = 0;
                     std::memcpy(&magic, pkt.Data.data() + 24, sizeof(uint16_t));
                     if (magic == 0x4648) {
                         uint8_t  pkt_type  = pkt.Data[26];
+                        uint8_t  frag_idx  = pkt.Data[27];
                         uint32_t tx_slot   = 0;
                         uint16_t tx_off_ms = 0;
                         uint16_t seq       = 0;
+                        uint32_t block_id  = 0;
+
                         std::memcpy(&tx_slot,   pkt.Data.data() + 28, sizeof(uint32_t));
                         std::memcpy(&tx_off_ms, pkt.Data.data() + 32, sizeof(uint16_t));
                         std::memcpy(&seq,       pkt.Data.data() + 34, sizeof(uint16_t));
+                        std::memcpy(&block_id,  pkt.Data.data() + 36, sizeof(uint32_t));
 
                         if (has_last_seq) {
                             uint16_t delta = static_cast<uint16_t>(seq - last_seq);
@@ -304,14 +502,12 @@ int main(int argc, char* argv[]) {
                             stats_phy_cnt.fetch_add(1);
                         }
 
-                        // Calcule l'origine t0 exacte de l'émetteur sans aucune dérive cumulée
                         int64_t t = now_us();
                         int64_t sample_t0 = t - (static_cast<int64_t>(tx_slot) * SLOT_US +
                                                  static_cast<int64_t>(tx_off_ms) * 1000);
                         if (!locked.load()) {
                             est_tx_t0_us.store(sample_t0);
                         } else {
-                            // Lissage doux (7/8 ancien + 1/8 nouveau) pour absorber la gigue USB
                             int64_t cur_t0 = est_tx_t0_us.load();
                             est_tx_t0_us.store(cur_t0 + (sample_t0 - cur_t0) / 8);
                         }
@@ -319,11 +515,57 @@ int main(int argc, char* argv[]) {
                         locked.store(true);
 
                         size_t valid_len = pkt.Data.size() - fcs_len;
-                        if (pkt_type == PKT_VIDEO_RTP && valid_len > rx_hdr_len) {
-                            size_t payload_len = valid_len - rx_hdr_len;
-                            stats_video_bytes.fetch_add(payload_len);
-                            sendto(sock, pkt.Data.data() + rx_hdr_len, payload_len,
-                                   0, (sockaddr*)&addr, sizeof(addr));
+                        if (pkt_type == PKT_VIDEO_FEC && valid_len > rx_hdr_len && frag_idx < fec::N) {
+                            if (has_retired_block && static_cast<int32_t>(block_id - last_retired_block) <= 0)
+                                return;
+
+                            size_t payload_len = std::min(valid_len - rx_hdr_len, fec::MAX_SHARD);
+                            auto& blk = rx_blocks[block_id];
+                            if (blk.count == 0) blk.first_seen_us = t;
+
+                            if (!blk.present[frag_idx]) {
+                                std::memset(blk.shards[frag_idx], 0, fec::MAX_SHARD);
+                                std::memcpy(blk.shards[frag_idx], pkt.Data.data() + rx_hdr_len, payload_len);
+                                blk.present[frag_idx] = true;
+                                blk.count++;
+                                blk.max_len = std::max(blk.max_len, payload_len);
+
+                                if (frag_idx < fec::K) {
+                                    deliver_shard(blk, frag_idx);
+                                }
+
+                                if (!blk.completed && blk.count >= fec::K) {
+                                    int missing_before = 0;
+                                    for (int d = 0; d < fec::K; ++d) {
+                                        if (!blk.present[d]) ++missing_before;
+                                    }
+                                    if (missing_before > 0) {
+                                        if (fec::decode_block(blk.shards, blk.present, blk.max_len)) {
+                                            stats_fec_repaired.fetch_add(missing_before);
+                                            for (int d = 0; d < fec::K; ++d) {
+                                                deliver_shard(blk, d);
+                                            }
+                                        }
+                                    }
+                                    blk.completed = true;
+                                }
+                            }
+
+                            while (!rx_blocks.empty()) {
+                                auto it = rx_blocks.begin();
+                                if ((t - it->second.first_seen_us) > 120000 || rx_blocks.size() > 32) {
+                                    if (!it->second.completed) {
+                                        for (int d = 0; d < fec::K; ++d) {
+                                            if (!it->second.delivered[d]) stats_fec_unrecoverable.fetch_add(1);
+                                        }
+                                    }
+                                    last_retired_block = it->first;
+                                    has_retired_block = true;
+                                    rx_blocks.erase(it);
+                                } else {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -338,7 +580,6 @@ int main(int argc, char* argv[]) {
                 while (running) {
                     int64_t t = now_us();
                     if (locked.load()) {
-                        // Décrochage uniquement après 1,2 seconde sans aucun paquet
                         if ((t - last_rx_us.load()) > 1200000) {
                             locked.store(false);
                             has_last_seq = false;
@@ -365,26 +606,28 @@ int main(int argc, char* argv[]) {
 
             std::thread stats_printer([&]() {
                 while (running) {
-                    uint64_t raw     = stats_raw_pkts.exchange(0);
-                    uint64_t rx      = stats_rx_pkts.exchange(0);
-                    uint64_t lost    = stats_lost_pkts.exchange(0);
-                    uint64_t bytes   = stats_video_bytes.exchange(0);
-                    uint64_t rssi_a  = stats_rssi_a_sum.exchange(0);
-                    uint64_t rssi_b  = stats_rssi_b_sum.exchange(0);
-                    uint64_t phy_cnt = stats_phy_cnt.exchange(0);
+                    uint64_t rx       = stats_rx_pkts.exchange(0);
+                    uint64_t lost     = stats_lost_pkts.exchange(0);
+                    uint64_t repaired = stats_fec_repaired.exchange(0);
+                    uint64_t unrec    = stats_fec_unrecoverable.exchange(0);
+                    uint64_t bytes    = stats_video_bytes.exchange(0);
+                    uint64_t rssi_a   = stats_rssi_a_sum.exchange(0);
+                    uint64_t rssi_b   = stats_rssi_b_sum.exchange(0);
+                    uint64_t phy_cnt  = stats_phy_cnt.exchange(0);
 
-                    uint64_t total = rx + lost;
-                    double loss_pct = (total > 0) ? (100.0 * lost / total) : (locked.load() ? 0.0 : 100.0);
+                    uint64_t total_radio = rx + lost;
+                    double radio_loss_pct = (total_radio > 0) ? (100.0 * lost / total_radio) : (locked.load() ? 0.0 : 100.0);
                     int avg_a = (phy_cnt > 0) ? static_cast<int>(rssi_a / phy_cnt) : 0;
                     int avg_b = (phy_cnt > 0) ? static_cast<int>(rssi_b / phy_cnt) : 0;
                     double kbps = (bytes * 8.0) / 1000.0;
 
                     std::cerr << "\r[" << (locked.load() ? "LOCKED" : "SCAN  ") << "] "
-                              << "CH: " << std::setw(3) << static_cast<int>(current_ch.load()) << " | "
-                              << "RX: " << std::setw(4) << rx << "/" << std::setw(4) << raw << " | "
-                              << "Perte: " << std::fixed << std::setprecision(1) << std::setw(5) << loss_pct << "% | "
-                              << "RSSI A/B: " << std::setw(3) << avg_a << "/" << std::setw(3) << avg_b << " | "
-                              << "Video: " << std::setprecision(0) << std::setw(4) << kbps << " kbps   "
+                              << "CH:" << std::setw(3) << static_cast<int>(current_ch.load()) << " | "
+                              << "Perte Radio:" << std::fixed << std::setprecision(1) << std::setw(5) << radio_loss_pct << "% | "
+                              << "FEC Réparés:" << std::setw(3) << repaired << " | "
+                              << "Perdus:" << std::setw(3) << unrec << " | "
+                              << "RSSI:" << std::setw(2) << avg_a << "/" << std::setw(2) << avg_b << " | "
+                              << "Vidéo:" << std::setprecision(0) << std::setw(4) << kbps << " kbps   "
                               << std::flush;
 
                     for (int i = 0; i < 20 && running; ++i)
@@ -410,5 +653,4 @@ int main(int argc, char* argv[]) {
     std::cerr << "Arrêt propre terminé.\n";
     return 0;
 }
-
 
