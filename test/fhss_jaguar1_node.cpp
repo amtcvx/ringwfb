@@ -37,13 +37,19 @@ namespace {
 constexpr uint16_t TARGET_VID = 0x0b05; // ASUS
 constexpr uint16_t TARGET_PID = 0x17d2; // USB-AC56 (RTL8812AU - jaguar1)
 
-// 38 canaux de 20 MHz : 13 en 2,4 GHz + 25 en 5 GHz
-constexpr std::array<uint8_t, 38> CHANNELS_38 = {
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+// 13 canaux 2,4 GHz + 25 canaux 5 GHz (total = 38 canaux de 20 MHz)
+constexpr std::array<uint8_t, 13> CHANNELS_2G = {
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13
+};
+
+constexpr std::array<uint8_t, 25> CHANNELS_5G = {
     36, 40, 44, 48, 52, 56, 60, 64,
     100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140,
     149, 153, 157, 161, 165
 };
+
+// Durée allouée uniquement lors d'une bascule inter-bande (2.4G <-> 5G, mesurée à ~445 ms)
+constexpr uint32_t INTER_BAND_DWELL_MS = 600;
 
 constexpr std::array<uint8_t, 4> HB_MAGIC = {'O', 'I', 'P', 'C'};
 constexpr uint8_t HB_VERSION = 1;
@@ -60,7 +66,6 @@ struct HeartbeatPayload {
     int8_t thermal_delta;    // Dérive thermique PA
 };
 
-// En-tête Radiotap minimal avec champ MCS (bit 19) forçant 20 MHz + SGI + STBC
 struct RadiotapTxStbcSgi {
     uint8_t it_version = 0;
     uint8_t it_pad = 0;
@@ -71,7 +76,6 @@ struct RadiotapTxStbcSgi {
     uint8_t mcs_index = 2;                         // HT MCS2 (QPSK 3/4)
 };
 
-// En-tête 802.11 Data minimal (24 octets)
 struct Ieee80211Hdr {
     uint16_t frame_control = 0x0008; // Data
     uint16_t duration = 0;
@@ -108,10 +112,30 @@ bool is_5ghz(uint8_t ch) {
     return ch >= 36;
 }
 
-std::array<uint8_t, 38> build_hop_sequence(uint64_t seed) {
-    std::array<uint8_t, 38> seq = CHANNELS_38;
+// Regroupe les 38 canaux par blocs de bande (ex: 9x 5G, 5x 2.4G, 8x 5G, 4x 2.4G, 8x 5G, 4x 2.4G)
+// Réduit les bascules lentes 2.4G <-> 5G à seulement 6 transitions par cycle de 38 sauts.
+std::array<uint8_t, 38> build_band_grouped_sequence(uint64_t seed) {
+    std::array<uint8_t, 13> pool_2g = CHANNELS_2G;
+    std::array<uint8_t, 25> pool_5g = CHANNELS_5G;
+
     std::mt19937_64 rng(seed);
-    std::shuffle(seq.begin(), seq.end(), rng);
+    std::shuffle(pool_2g.begin(), pool_2g.end(), rng);
+    std::shuffle(pool_5g.begin(), pool_5g.end(), rng);
+
+    std::array<uint8_t, 38> seq{};
+    size_t out = 0, i5 = 0, i2 = 0;
+
+    constexpr std::array<size_t, 3> blocks_5g = {9, 8, 8}; // Total = 25
+    constexpr std::array<size_t, 3> blocks_2g = {5, 4, 4}; // Total = 13
+
+    for (size_t b = 0; b < 3; ++b) {
+        for (size_t k = 0; k < blocks_5g[b] && i5 < pool_5g.size(); ++k) {
+            seq[out++] = pool_5g[i5++];
+        }
+        for (size_t k = 0; k < blocks_2g[b] && i2 < pool_2g.size(); ++k) {
+            seq[out++] = pool_2g[i2++];
+        }
+    }
     return seq;
 }
 
@@ -120,12 +144,13 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
-    // Arguments : <graine_fhss> <dwell_ms> <mode: tx|rx>
+    // Arguments : <graine_fhss> <intra_dwell_ms> <mode: tx|rx>
+    // Recommandé : intra_dwell_ms = 90 à 120 ms (FastRetune intra-bande = ~42 ms)
     uint64_t hop_seed = (argc > 1) ? std::stoull(argv[1], nullptr, 0) : 0x20260B0517D2ULL;
-    uint32_t dwell_ms = (argc > 2) ? static_cast<uint32_t>(std::stoul(argv[2])) : 20;
+    uint32_t intra_dwell_ms = (argc > 2) ? static_cast<uint32_t>(std::stoul(argv[2])) : 100;
     bool master_tx_mode = (argc > 3 && std::string(argv[3]) == "tx");
 
-    auto hop_sequence = build_hop_sequence(hop_seed);
+    auto hop_sequence = build_band_grouped_sequence(hop_seed);
 
     // 1. Ouverture USB directe de l'adaptateur 0b05:17d2 (ASUS USB-AC56 / RTL8812AU)
     libusb_context* usb_ctx = nullptr;
@@ -156,10 +181,10 @@ int main(int argc, char* argv[]) {
     logger->set_level(Logger::Level::Warn);
 
     devourer::DeviceConfig cfg;
-    cfg.rx.keep_corrupted = true;   // Mesure précise du PER
-    cfg.rx.urbs = 4;                // File USB courte pour faible latence des Heartbeats
-    cfg.rx.urb_bytes = 4096;        // Buffers 4 Ko
-    cfg.tuning.disable_cca = true;  // Désactive le backoff CCA pour tenir la cadence FHSS
+    cfg.rx.keep_corrupted = true;
+    cfg.rx.urbs = 4;
+    cfg.rx.urb_bytes = 4096;
+    cfg.tuning.disable_cca = true;
 
     WiFiDriver driver(logger);
     auto radio = driver.CreateRadio(handle, usb_ctx, nullptr, cfg);
@@ -176,21 +201,18 @@ int main(int argc, char* argv[]) {
     std::cout << "Radio détectée : " << adapter_caps.chip_name
               << " | STBC_OK=" << tx_caps.stbc_ok << "\n";
 
-    // Horloge de référence pour les traces CSV
     auto t0_epoch = std::chrono::steady_clock::now();
     auto now_us = [&]() -> uint64_t {
         return std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - t0_epoch).count();
     };
 
-    // Ouverture du fichier de traces CSV
     std::ofstream trace_file("sync_trace.csv", std::ios::out | std::ios::trunc);
     std::mutex trace_mtx;
     if (trace_file.is_open()) {
-        trace_file << "timestamp_us,event,state,hop_idx,channel,band,retune_us,phase_err_us,tsf_delta_us,rssi_dbm,snr_db,seq_num\n";
+        trace_file << "timestamp_us,event,state,hop_idx,channel,band,dwell_ms,retune_us,phase_err_us,tsf_delta_us,rssi_dbm,snr_db,seq_num\n";
     }
 
-    // État partagé (aucun appel USB sous ces verrous)
     std::mutex stats_mtx;
     std::array<ChannelStats, 38> channel_stats{};
     std::atomic<uint8_t> current_hop_idx{0};
@@ -202,6 +224,7 @@ int main(int argc, char* argv[]) {
 
     std::atomic<bool> is_locked{master_tx_mode};
     std::atomic<uint64_t> last_slot_start_us{now_us()};
+    std::atomic<uint32_t> active_slot_dwell_ms{intra_dwell_ms};
     std::atomic<int64_t> phase_correction_us{0};
 
     uint8_t active_channel = hop_sequence[0];
@@ -213,7 +236,7 @@ int main(int argc, char* argv[]) {
     radio->InitWrite(init_ch);
     radio->SetCcaMode(true);
 
-    // 3. Callback RX : verrouillage synchro, mesure d'erreur de phase et trace HB_RX
+    // 3. Callback RX : verrouillage synchro et calcul d'erreur de phase centré sur le créneau
     auto rx_callback = [&](const Packet& pkt) {
         uint64_t rx_arrival_us = now_us();
         uint8_t idx = current_hop_idx.load(std::memory_order_relaxed);
@@ -244,19 +267,19 @@ int main(int argc, char* argv[]) {
             if (hb->magic == HB_MAGIC && hb->version == HB_VERSION) {
                 heartbeat_rx_count.fetch_add(1, std::memory_order_relaxed);
 
-                // Recalage sur l'index FHSS de l'émetteur
                 uint8_t remote_idx = hb->current_hop_idx;
                 if (remote_idx < 38) {
                     current_hop_idx.store(remote_idx, std::memory_order_relaxed);
                 }
 
-                // Mesure de l'erreur de phase par rapport au début du créneau local
+                // Cible : réception au milieu de la fenêtre utile (après retune)
                 uint64_t slot_t0 = last_slot_start_us.load(std::memory_order_relaxed);
+                uint32_t slot_dwell = active_slot_dwell_ms.load(std::memory_order_relaxed);
                 int64_t arrival_offset_us = static_cast<int64_t>(rx_arrival_us) - static_cast<int64_t>(slot_t0);
-                // Cible idéale : réception à ~2500 µs après le début du saut (marge retune TX)
-                int64_t phase_err = arrival_offset_us - 2500;
-                if (!master_tx_mode && std::abs(phase_err) < static_cast<int64_t>(dwell_ms * 1000)) {
-                    // Correction proportionnelle douce (50 %) pour éviter les oscillations
+                int64_t target_center_us = static_cast<int64_t>(slot_dwell * 1000) / 2;
+                int64_t phase_err = arrival_offset_us - target_center_us;
+
+                if (!master_tx_mode && std::abs(phase_err) < static_cast<int64_t>(slot_dwell * 1000)) {
                     phase_correction_us.store(phase_err / 2, std::memory_order_relaxed);
                 }
 
@@ -282,7 +305,8 @@ int main(int argc, char* argv[]) {
                     trace_file << rx_arrival_us << ",HB_RX,"
                                << (is_locked.load() ? "LOCKED" : "SEARCH") << ","
                                << int(remote_idx) << "," << int(ch) << ","
-                               << (is_5ghz(ch) ? "5G" : "2.4G") << ",0,"
+                               << (is_5ghz(ch) ? "5G" : "2.4G") << ","
+                               << slot_dwell << ",0,"
                                << phase_err << "," << tsf_delta << ","
                                << int(rssi_dbm) << "," << int(snr_db) << ","
                                << hb->seq_num << "\n";
@@ -329,15 +353,15 @@ int main(int argc, char* argv[]) {
             std::cout << "\r[" << (is_locked.load() ? "LOCKED" : "SEARCH") << "]"
                       << " Ch:" << std::setw(3) << int(ch)
                       << " (" << (is_5ghz(ch) ? "5G  " : "2.4G") << ")"
-                      << " | Retune:" << std::setw(4) << last_retune_duration_us.load() << "us"
+                      << " | Dwell:" << std::setw(3) << active_slot_dwell_ms.load() << "ms"
+                      << " | Retune:" << std::setw(6) << last_retune_duration_us.load() << "us"
                       << " | HB_RX:" << std::setw(5) << heartbeat_rx_count.load()
                       << " | RSSI:" << std::setw(4) << int(last_rx_rssi.load()) << "dBm"
-                      << " | dTSF:" << std::setw(7) << last_tsf_delta_us.load() << "us"
                       << " | Excl:" << blacklisted_cnt << "/38   " << std::flush;
         }
     });
 
-    // 5. Boucle principale : Machine à états SEARCH / LOCKED + FHSS 38 canaux
+    // 5. Boucle principale : FHSS regroupé par bande + Dwell adaptatif
     std::array<uint8_t, sizeof(RadiotapTxStbcSgi) + sizeof(Ieee80211Hdr) + sizeof(HeartbeatPayload)> tx_frame{};
     auto* rtap = reinterpret_cast<RadiotapTxStbcSgi*>(tx_frame.data());
     auto* dot11 = reinterpret_cast<Ieee80211Hdr*>(tx_frame.data() + sizeof(RadiotapTxStbcSgi));
@@ -351,15 +375,14 @@ int main(int argc, char* argv[]) {
 
     uint32_t tx_seq = 0;
     uint64_t last_hb_seen = 0;
-    std::cout << "Liaison FHSS active | Mode=" << (master_tx_mode ? "MAITRE_TX" : "AUTO_SYNC")
-              << " | Dwell=" << dwell_ms << "ms | Traces -> sync_trace.csv\n";
+    std::cout << "Liaison FHSS par bande active | Mode=" << (master_tx_mode ? "MAITRE_TX" : "AUTO_SYNC")
+              << " | IntraDwell=" << intra_dwell_ms << "ms | InterDwell=" << INTER_BAND_DWELL_MS << "ms\n";
 
     while (g_running.load(std::memory_order_relaxed)) {
         auto slot_start = std::chrono::steady_clock::now();
         uint64_t slot_start_us = now_us();
         last_slot_start_us.store(slot_start_us, std::memory_order_relaxed);
 
-        // Transition SEARCH <-> LOCKED selon la réception des Heartbeats
         uint64_t current_hb = heartbeat_rx_count.load(std::memory_order_relaxed);
         if (current_hb > last_hb_seen) {
             last_hb_seen = current_hb;
@@ -375,7 +398,6 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // En mode SEARCH, reste sur le canal 0 jusqu'à capter l'émetteur
         uint8_t next_idx = current_hop_idx.load(std::memory_order_relaxed);
         if (is_locked.load(std::memory_order_relaxed)) {
             next_idx = (next_idx + 1) % 38;
@@ -388,8 +410,11 @@ int main(int argc, char* argv[]) {
         }
 
         uint8_t target_ch = hop_sequence[next_idx];
-        uint64_t retune_us = 0;
+        bool band_changed = (is_5ghz(target_ch) != is_5ghz(active_channel));
+        uint32_t current_dwell = band_changed ? INTER_BAND_DWELL_MS : intra_dwell_ms;
+        active_slot_dwell_ms.store(current_dwell, std::memory_order_relaxed);
 
+        uint64_t retune_us = 0;
         if (target_ch != active_channel) {
             uint64_t t_before = now_us();
             radio->FastRetune(target_ch, true);
@@ -404,7 +429,7 @@ int main(int argc, char* argv[]) {
                        << (is_locked.load() ? "LOCKED" : "SEARCH") << ","
                        << int(next_idx) << "," << int(target_ch) << ","
                        << (is_5ghz(target_ch) ? "5G" : "2.4G") << ","
-                       << retune_us << ",0,"
+                       << current_dwell << "," << retune_us << ",0,"
                        << last_tsf_delta_us.load() << ","
                        << int(last_rx_rssi.load()) << ","
                        << int(last_rx_snr.load()) << ","
@@ -425,6 +450,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // Envoi du Heartbeat en milieu de fenêtre utile (après le retune des deux côtés)
         if (master_tx_mode || is_locked.load(std::memory_order_relaxed)) {
             hb->current_hop_idx = next_idx;
             hb->seq_num = ++tx_seq;
@@ -438,7 +464,7 @@ int main(int argc, char* argv[]) {
         }
 
         int64_t corr = phase_correction_us.exchange(0, std::memory_order_relaxed);
-        auto next_wakeup = slot_start + std::chrono::milliseconds(dwell_ms) + std::chrono::microseconds(corr);
+        auto next_wakeup = slot_start + std::chrono::milliseconds(current_dwell) + std::chrono::microseconds(corr);
         if (next_wakeup > std::chrono::steady_clock::now()) {
             std::this_thread::sleep_until(next_wakeup);
         }
