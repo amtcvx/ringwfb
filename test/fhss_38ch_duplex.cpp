@@ -1,11 +1,19 @@
 /*
 g++ -O3 -std=c++20 -Isrc fhss_38ch_duplex.cpp -I../devourer/src/ ../devourer/build/libdevourer.a -lusb-1.0 -lpthread -o fhss_38ch_duplex
 
-sudo ./fhss_38ch_duplex --role tx --dwell-ms 20 2>tx_diag.log | tee tx_events.jsonl
+./fhss_38ch_duplex --role tx --dwell-ms 20 2>tx_diag.log | tee tx_events.jsonl
 
-sudo ./fhss_38ch_duplex --role rx --dwell-ms 20 --hb-ms 80 2>rx_diag.log | tee rx_events.jsonl
+./fhss_38ch_duplex --role rx --dwell-ms 20 --hb-ms 80 2>rx_diag.log | tee rx_events.jsonl
 
 */
+// Compilation :
+// g++ -O3 -std=c++20 -I../devourer/src fhss_38ch_duplex.cpp ../devourer/build/libdevourer.a -lusb-1.0 -lpthread -o fhss_38ch_duplex
+//
+// Lancement Host B (Récepteur - démarrer en premier) :
+//   sudo ./fhss_38ch_duplex --role rx --dwell-ms 20 --hb-ms 80 2>rx_diag.log | tee rx_events.jsonl
+// Lancement Host A (Émetteur) :
+//   sudo ./fhss_38ch_duplex --role tx --dwell-ms 20 2>tx_diag.log | tee tx_events.jsonl
+
 #include <libusb-1.0/libusb.h>
 #include <atomic>
 #include <array>
@@ -38,9 +46,9 @@ static constexpr uint16_t TARGET_VID = 0x0b05;
 static constexpr uint16_t TARGET_PID = 0x17d2;
 
 // Plan de 38 canaux 20 MHz regroupés par bande :
-// - Indices 0..12  : 13 canaux 2,4 GHz (sauts intra-bande ~1.6 ms via FastRetune)
-// - Indices 13..37 : 25 canaux 5 GHz   (sauts intra-bande ~1.6 ms via FastRetune)
-// - Transitions 12->13 et 37->0 : bascules inter-bandes (~275 ms sur RTL8812AU)
+// - Indices 0..12  : 13 canaux 2,4 GHz (sauts intra-bande ~0.3-0.7 ms via FastRetune)
+// - Indices 13..37 : 25 canaux 5 GHz   (sauts intra-bande ~0.3-0.7 ms via FastRetune)
+// - Transitions 12->13 et 37->0 : bascules inter-bandes (~450 ms avec IQK ou ~140 ms avec --fast-band)
 static constexpr std::array<uint8_t, 38> CHANNELS_38 = {
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
     36, 40, 44, 48, 52, 56, 60, 64,
@@ -161,6 +169,7 @@ int main(int argc, char** argv) {
     uint32_t dwell_ms = 20;
     uint32_t hb_period_ms = 80;
     uint8_t mcs_idx = 3;
+    bool fast_band = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -168,6 +177,7 @@ int main(int argc, char** argv) {
         else if (arg == "--dwell-ms" && i + 1 < argc) dwell_ms = std::stoul(argv[++i]);
         else if (arg == "--hb-ms" && i + 1 < argc) hb_period_ms = std::stoul(argv[++i]);
         else if (arg == "--mcs" && i + 1 < argc) mcs_idx = static_cast<uint8_t>(std::stoul(argv[++i]));
+        else if (arg == "--fast-band") fast_band = true;
     }
 
     std::signal(SIGINT, on_signal);
@@ -199,6 +209,9 @@ int main(int argc, char** argv) {
 
     devourer::DeviceConfig cfg;
     cfg.rx.keep_corrupted = false;
+    if (fast_band) {
+        cfg.tuning.disable_iqk = true; // Évite les ~300 ms d'IQK à chaque bascule de bande
+    }
 
     WiFiDriver driver(logger);
     guard.radio = driver.CreateRadio(guard.handle, guard.ctx, guard.usb_lock, cfg);
@@ -289,15 +302,26 @@ int main(int argc, char** argv) {
         }
     };
 
+    std::atomic<bool> rx_loop_started{false};
     std::thread rx_thread([&]() {
+        if (!g_running.load(std::memory_order_acquire)) {
+            return;
+        }
+        rx_loop_started.store(true, std::memory_order_release);
         guard.radio->StartRxLoop(rx_callback);
     });
+
+    while (g_running.load(std::memory_order_acquire) &&
+           !rx_loop_started.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(milliseconds(1));
+    }
 
     uint32_t tx_seq = 0;
     uint32_t hb_seq = 0;
     uint64_t last_hb_tx_us = now_us();
     uint64_t last_summary_us = now_us();
     uint8_t prev_ch = CHANNELS_38[0];
+    bool hold_for_sync = false;
 
     fprintf(stderr, "devourer [I] Demarrage FHSS 38 canaux (2.4+5GHz) | role=%s | MCS%u/20/SGI/STBC\n",
             role.c_str(), mcs_idx);
@@ -313,6 +337,9 @@ int main(int argc, char** argv) {
 
         if (band_changed) {
             std::this_thread::sleep_for(milliseconds(2));
+            if (role == "rx") {
+                hold_for_sync = true; // Attendre la fin de calibration IQK du TX avant de reprendre
+            }
         }
 
         emit_jsonl("{\"ev\":\"hop.dwell\",\"t_ms\":%llu,\"role\":\"%s\",\"slot\":%u,"
@@ -346,9 +373,23 @@ int main(int argc, char** argv) {
                            (now_us() - t0_us) / 1000ULL, hb_age_ms);
             }
         } else {
+            // Attente de la première balise DATA_SYNC du TX après un changement de bande
+            if (hold_for_sync) {
+                uint64_t sync_deadline_us = now_us() + 250000ULL;
+                uint64_t rx_before = total_rx_frames.load(std::memory_order_relaxed);
+                while (g_running.load() && now_us() < sync_deadline_us) {
+                    if (total_rx_frames.load(std::memory_order_relaxed) > rx_before) {
+                        dwell_end_us = now_us() + (dwell_ms * 1000ULL);
+                        break;
+                    }
+                    std::this_thread::sleep_for(microseconds(500));
+                }
+                hold_for_sync = false;
+            }
+
             uint64_t listen_until_us = (dwell_end_us > 3000) ? (dwell_end_us - 3000) : dwell_end_us;
             while (g_running.load() && now_us() < listen_until_us) {
-                std::this_thread::sleep_for(milliseconds(1));
+                std::this_thread::sleep_for(microseconds(500));
             }
 
             if ((now_us() - last_hb_tx_us) >= (hb_period_ms * 1000ULL)) {
