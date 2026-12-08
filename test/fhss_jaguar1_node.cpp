@@ -109,7 +109,7 @@ struct VideoChunkHeader {
     uint16_t payload_len;
 };
 
-// MCS 6 (64-QAM 3/4, ~65 Mbps PHY) + 20 MHz + SGI (400 ns) + STBC 1-stream
+// En-tête Radiotap 20 MHz + SGI (400 ns) + STBC 1-stream (MCS dynamique par bande)
 struct RadiotapTxStbcSgi {
     uint8_t it_version = 0;
     uint8_t it_pad = 0;
@@ -117,7 +117,7 @@ struct RadiotapTxStbcSgi {
     uint32_t it_present = (1u << 19); // IEEE80211_RADIOTAP_MCS
     uint8_t mcs_known = 0x01 | 0x02 | 0x04 | 0x20; // BW | MCS | GI | STBC
     uint8_t mcs_flags = 0x00 | 0x04 | (1u << 5);   // 20 MHz | SGI (400 ns) | STBC 1-stream
-    uint8_t mcs_index = 6;                         // HT MCS6
+    uint8_t mcs_index = 6;                         // Mis à jour dynamiquement (6 en 5G, 3 en 2.4G)
 };
 
 struct Ieee80211Hdr {
@@ -553,7 +553,7 @@ int main(int argc, char* argv[]) {
     std::cout << "Liaison Vidéo + FHSS active | Mode=" << (master_tx_mode ? "MAITRE_TX" : "AUTO_SYNC")
               << " | IntraDwell=" << intra_dwell_ms << "ms | Traces -> video_trace.csv\n";
 
-    // Vide la file vidéo avec lissage USB de 250 µs par paquet pour éviter toute saturation TX
+    // Vide la file vidéo avec lissage USB de 80 µs et modulation adaptative par bande (MCS 6 en 5G, MCS 3 en 2.4G)
     auto flush_video_queue = [&](std::chrono::steady_clock::time_point deadline) {
         if (!master_tx_mode) return;
         while (g_running.load(std::memory_order_relaxed) &&
@@ -571,12 +571,13 @@ int main(int argc, char* argv[]) {
             std::memcpy(vid_frame.data() + sizeof(RadiotapTxStbcSgi) + sizeof(Ieee80211Hdr) + sizeof(VideoChunkHeader),
                         rtp_pkt.data(), rtp_pkt.size());
 
+            vid_rtap->mcs_index = is_5ghz(active_channel) ? 6 : 3;
             vid_dot11->seq_ctrl = static_cast<uint16_t>((vid_seq & 0x0FFF) << 4);
             size_t total_len = sizeof(RadiotapTxStbcSgi) + sizeof(Ieee80211Hdr) + sizeof(VideoChunkHeader) + rtp_pkt.size();
             radio->send_packet(vid_frame.data(), total_len);
             video_tx_pkts.fetch_add(1, std::memory_order_relaxed);
             video_tx_bytes.fetch_add(rtp_pkt.size(), std::memory_order_relaxed);
-            std::this_thread::sleep_for(std::chrono::microseconds(250));
+            std::this_thread::sleep_for(std::chrono::microseconds(80));
         }
     };
 
@@ -631,6 +632,7 @@ int main(int argc, char* argv[]) {
             hb->reported_snr = last_rx_snr.load(std::memory_order_relaxed);
             hb->thermal_delta = 0;
 
+            hb_rtap->mcs_index = is_5ghz(active_channel) ? 4 : 2;
             hb_dot11->seq_ctrl = static_cast<uint16_t>((tx_seq & 0x0FFF) << 4);
             radio->send_packet(hb_frame.data(), hb_frame.size());
         };
