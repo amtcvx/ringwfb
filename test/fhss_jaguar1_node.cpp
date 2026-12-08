@@ -148,7 +148,7 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
-    // Défaut recommandé : intra_dwell_ms = 80 ms (absorbe le 1er saut post-bande à 42 ms + sauts suivants à 0,5 ms)
+    // Défaut recommandé : intra_dwell_ms = 80 ms (absorbe le 1er saut post-bande à 43 ms + sauts suivants à 0,5 ms)
     uint64_t hop_seed = (argc > 1) ? std::stoull(argv[1], nullptr, 0) : 0x20260B0517D2ULL;
     uint32_t intra_dwell_ms = (argc > 2) ? static_cast<uint32_t>(std::stoul(argv[2])) : 80;
     bool master_tx_mode = (argc > 3 && std::string(argv[3]) == "tx");
@@ -237,7 +237,7 @@ int main(int argc, char* argv[]) {
     radio->InitWrite(init_ch);
     radio->SetCcaMode(true);
 
-    // 3. Callback RX : verrouillage synchro et recalage de phase filtré sur le créneau actif
+    // 3. Callback RX : verrouillage synchro et recalage de phase sur tous les créneaux actifs
     auto rx_callback = [&](const Packet& pkt) {
         uint64_t rx_arrival_us = now_us();
         uint8_t idx = current_hop_idx.load(std::memory_order_relaxed);
@@ -279,14 +279,14 @@ int main(int argc, char* argv[]) {
                 uint32_t slot_dwell = active_slot_dwell_ms.load(std::memory_order_relaxed);
                 int64_t arrival_offset_us = static_cast<int64_t>(rx_arrival_us) - static_cast<int64_t>(slot_t0);
 
-                // L'émetteur émet à 45 ms (intra-bande) ou 500 ms (inter-bande)
+                // L'émetteur émet à 55 ms (intra-bande) ou 500 ms (inter-bande)
                 int64_t target_offset_us = (slot_dwell == INTER_BAND_DWELL_MS)
                     ? 500000LL
-                    : 45000LL;
+                    : 55000LL;
                 int64_t phase_err = arrival_offset_us - target_offset_us;
 
-                // Corrige la phase uniquement si le paquet appartient bien au créneau actif
-                if (!master_tx_mode && slot_dwell != INTER_BAND_DWELL_MS && remote_idx == local_idx) {
+                // Corrige la phase sur tous les créneaux (intra et inter-bande) si le paquet correspond au slot actif
+                if (!master_tx_mode && remote_idx == local_idx) {
                     int64_t step = std::clamp<int64_t>((phase_err * 4) / 5, -35000, 35000);
                     phase_correction_us.store(step, std::memory_order_relaxed);
                 }
@@ -476,8 +476,8 @@ int main(int argc, char* argv[]) {
                 std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(500));
                 send_heartbeat();
             } else {
-                // Saut intra-bande (80 ms) : émission centrée à 45 ms
-                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(45));
+                // Saut intra-bande (80 ms) : émission centrée à 55 ms (marge de 12 ms après le retune de 43 ms)
+                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(55));
                 send_heartbeat();
             }
         }
