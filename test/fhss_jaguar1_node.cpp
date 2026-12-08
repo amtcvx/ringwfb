@@ -95,6 +95,7 @@ struct FrameHeader {
 struct HeartbeatPayload {
     FrameHeader hdr;
     uint8_t current_hop_idx;
+    uint16_t slot_offset_ms; // Instant exact d'émission dans le créneau TX (ms)
     uint32_t seq_num;
     uint32_t tx_tsf_low_us;
     int8_t reported_rssi;
@@ -391,12 +392,13 @@ int main(int argc, char* argv[]) {
             uint8_t remote_idx = hb->current_hop_idx;
             uint8_t local_idx = current_hop_idx.load(std::memory_order_relaxed);
             bool was_locked = is_locked.load(std::memory_order_relaxed);
+            uint64_t offset_us = static_cast<uint64_t>(hb->slot_offset_ms) * 1000ULL;
 
-            // Acquisition initiale (SEARCH -> LOCKED) calibrée sur l'émission prioritaire à 16 ms
+            // Acquisition initiale (SEARCH -> LOCKED) : cale exactement le créneau sur slot_offset_ms
             if (!master_tx_mode && !was_locked && remote_idx < 38) {
                 current_hop_idx.store(remote_idx, std::memory_order_relaxed);
                 is_locked.store(true, std::memory_order_relaxed);
-                last_slot_start_us.store(rx_arrival_us - 16000ULL, std::memory_order_relaxed);
+                last_slot_start_us.store(rx_arrival_us - offset_us, std::memory_order_relaxed);
                 phase_correction_us.store(0, std::memory_order_relaxed);
                 force_wakeup_now.store(true, std::memory_order_relaxed);
             } else if (remote_idx < 38 && (remote_idx >= local_idx || (local_idx > 30 && remote_idx < 5))) {
@@ -404,10 +406,8 @@ int main(int argc, char* argv[]) {
             }
 
             uint64_t slot_t0 = last_slot_start_us.load(std::memory_order_relaxed);
-            uint32_t slot_dwell = active_slot_dwell_ms.load(std::memory_order_relaxed);
             int64_t arrival_offset_us = static_cast<int64_t>(rx_arrival_us) - static_cast<int64_t>(slot_t0);
-            int64_t target_offset_us = (slot_dwell == INTER_BAND_DWELL_MS) ? 500000LL : 16000LL;
-            int64_t phase_err = was_locked ? (arrival_offset_us - target_offset_us) : 0;
+            int64_t phase_err = was_locked ? (arrival_offset_us - static_cast<int64_t>(offset_us)) : 0;
 
             if (!master_tx_mode && was_locked && remote_idx == local_idx && std::abs(phase_err) < 8000) {
                 int64_t step = std::clamp<int64_t>(phase_err / 2, -10000, 10000);
@@ -622,13 +622,14 @@ int main(int argc, char* argv[]) {
             last_retune_duration_us.store(now_us() - t_before, std::memory_order_relaxed);
             active_channel = target_ch;
         }
-        auto send_heartbeat = [&]() {
+        auto send_heartbeat = [&](uint16_t offset_ms) {
             uint32_t now_tsf_low = 0;
             try {
                 now_tsf_low = static_cast<uint32_t>(radio->ReadTsf() & 0xFFFFFFFFULL);
             } catch (...) {}
 
             hb->current_hop_idx = next_idx;
+            hb->slot_offset_ms = offset_ms;
             hb->seq_num = ++tx_seq;
             hb->tx_tsf_low_us = now_tsf_low;
             hb->reported_rssi = last_rx_rssi.load(std::memory_order_relaxed);
@@ -650,7 +651,8 @@ int main(int argc, char* argv[]) {
 
         int64_t corr = phase_correction_us.exchange(0, std::memory_order_relaxed);
         auto next_wakeup = slot_start + std::chrono::milliseconds(current_dwell) + std::chrono::microseconds(corr);
-        auto tx_deadline = next_wakeup - std::chrono::milliseconds(4);
+        // Marge de garde de 8 ms avant chaque saut pour éviter les pertes en fin de créneau
+        auto tx_deadline = next_wakeup - std::chrono::milliseconds(8);
 
         uint8_t prev_idx = (next_idx == 0) ? 37 : (next_idx - 1);
         uint8_t prev_ch = hop_sequence[prev_idx];
@@ -661,23 +663,23 @@ int main(int argc, char* argv[]) {
             if (band_changed) {
                 // Bascule inter-bande (580 ms) : Heartbeats à 488 ms et 512 ms puis vidéo
                 std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(488));
-                send_heartbeat();
+                send_heartbeat(488);
                 std::this_thread::sleep_for(std::chrono::milliseconds(24));
-                send_heartbeat();
+                send_heartbeat(512);
                 flush_video_queue(tx_deadline);
             } else if (first_hop_in_band) {
                 // 1er saut post-bande (retune ~43 ms) : Heartbeats à 46 ms et 58 ms puis vidéo
                 std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(46));
-                send_heartbeat();
+                send_heartbeat(46);
                 std::this_thread::sleep_for(std::chrono::milliseconds(12));
-                send_heartbeat();
+                send_heartbeat(58);
                 flush_video_queue(tx_deadline);
             } else {
                 // Saut intra-bande rapide : Heartbeats prioritaires à 10 ms et 22 ms puis vidéo continue
                 std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(10));
-                send_heartbeat();
+                send_heartbeat(10);
                 std::this_thread::sleep_for(std::chrono::milliseconds(12));
-                send_heartbeat();
+                send_heartbeat(22);
                 flush_video_queue(tx_deadline);
             }
         }
@@ -685,8 +687,10 @@ int main(int argc, char* argv[]) {
         while (g_running.load(std::memory_order_relaxed) &&
                std::chrono::steady_clock::now() < next_wakeup) {
             if (force_wakeup_now.exchange(false, std::memory_order_relaxed)) {
-                uint32_t remaining_ms = (intra_dwell_ms > 16) ? (intra_dwell_ms - 16) : 32;
-                next_wakeup = std::chrono::steady_clock::now() + std::chrono::milliseconds(remaining_ms);
+                uint64_t elapsed_us = now_us() - last_slot_start_us.load(std::memory_order_relaxed);
+                uint64_t total_us = static_cast<uint64_t>(current_dwell) * 1000ULL;
+                uint64_t rem_us = (total_us > elapsed_us) ? (total_us - elapsed_us) : 1000ULL;
+                next_wakeup = std::chrono::steady_clock::now() + std::chrono::microseconds(rem_us);
             }
             std::this_thread::sleep_for(std::chrono::microseconds(500));
         }
