@@ -1,9 +1,9 @@
 /*
 g++ -std=c++20 -O2 fhss_jaguar1_node.cpp -I../devourer/src -L../devourer/build -ldevourer $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_jaguar1_node
 
-./fhss_jaguar1_node 0x20260B0517D2 80 tx
+./fhss_jaguar1_node 0x20260B0517D2 90 tx
 
-./fhss_jaguar1_node 0x20260B0517D2 80 rx
+./fhss_jaguar1_node 0x20260B0517D2 90 rx
 
 */
 #include <algorithm>
@@ -238,7 +238,7 @@ int main(int argc, char* argv[]) {
     radio->InitWrite(init_ch);
     radio->SetCcaMode(true);
 
-    // 3. Callback RX : verrouillage synchro immédiat à l'acquisition + suivi de phase
+    // 3. Callback RX : verrouillage synchro immédiat à l'acquisition + suivi de phase filtré
     auto rx_callback = [&](const Packet& pkt) {
         uint64_t rx_arrival_us = now_us();
         uint8_t idx = current_hop_idx.load(std::memory_order_relaxed);
@@ -288,15 +288,15 @@ int main(int argc, char* argv[]) {
                 uint32_t slot_dwell = active_slot_dwell_ms.load(std::memory_order_relaxed);
                 int64_t arrival_offset_us = static_cast<int64_t>(rx_arrival_us) - static_cast<int64_t>(slot_t0);
 
-                // Centre des deux Heartbeats : 58 ms (intra-bande) ou 500 ms (inter-bande)
+                // Centre des deux Heartbeats : 58 ms (intra-bande) ou 502 ms (inter-bande)
                 int64_t target_offset_us = (slot_dwell == INTER_BAND_DWELL_MS)
-                    ? 500000LL
+                    ? 502000LL
                     : 58000LL;
                 int64_t phase_err = was_locked ? (arrival_offset_us - target_offset_us) : 0;
 
-                // On recale sur le premier HB reçu dans le slot (si |phase_err| < 15 ms)
-                if (!master_tx_mode && was_locked && remote_idx == local_idx && std::abs(phase_err) < 15000) {
-                    int64_t step = std::clamp<int64_t>((phase_err * 3) / 4, -20000, 20000);
+                // Correction douce bornée à ±10 ms si le paquet correspond au slot actif
+                if (!master_tx_mode && was_locked && remote_idx == local_idx && std::abs(phase_err) < 8000) {
+                    int64_t step = std::clamp<int64_t>(phase_err / 2, -10000, 10000);
                     phase_correction_us.store(step, std::memory_order_relaxed);
                 }
 
@@ -378,7 +378,7 @@ int main(int argc, char* argv[]) {
         }
     });
 
-    // 5. Boucle principale : FHSS regroupé par bande + double Heartbeat intra-bande
+    // 5. Boucle principale : FHSS regroupé par bande + double Heartbeat intra et inter-bande
     std::array<uint8_t, sizeof(RadiotapTxStbcSgi) + sizeof(Ieee80211Hdr) + sizeof(HeartbeatPayload)> tx_frame{};
     auto* rtap = reinterpret_cast<RadiotapTxStbcSgi*>(tx_frame.data());
     auto* dot11 = reinterpret_cast<Ieee80211Hdr*>(tx_frame.data() + sizeof(RadiotapTxStbcSgi));
@@ -481,8 +481,10 @@ int main(int argc, char* argv[]) {
 
         if (master_tx_mode || is_locked.load(std::memory_order_relaxed)) {
             if (band_changed) {
-                // Bascule inter-bande (580 ms) : Heartbeat centré à 500 ms
-                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(500));
+                // Bascule inter-bande (580 ms) : double Heartbeat à 490 ms et 515 ms
+                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(490));
+                send_heartbeat();
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
                 send_heartbeat();
             } else {
                 // Saut intra-bande (90 ms) : double Heartbeat à 52 ms et 64 ms
