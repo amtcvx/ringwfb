@@ -1,9 +1,9 @@
 /*
 g++ -std=c++20 -O2 fhss_jaguar1_node.cpp -I../devourer/src -L../devourer/build -ldevourer $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_jaguar1_node
 
-./fhss_jaguar1_node 0x20260B0517D2 90 tx
+./fhss_jaguar1_node 0x20260B0517D2 110 tx
 
-./fhss_jaguar1_node 0x20260B0517D2 90 rx
+./fhss_jaguar1_node 0x20260B0517D2 110 rx
 
 sync_trace.csv
 video_trace.csv
@@ -65,7 +65,7 @@ constexpr uint16_t TARGET_PID = 0x17d2; // USB-AC56 (RTL8812AU - jaguar1)
 
 constexpr uint16_t VIDEO_UDP_PORT = 5000;
 constexpr size_t MAX_UDP_PAYLOAD = 1460;
-constexpr size_t MAX_TX_QUEUE_PACKETS = 180; // ~600 ms de tampon vidéo à 3 Mbps
+constexpr size_t MAX_TX_QUEUE_PACKETS = 300; // Absorbe les bascules de 480 ms à 3 Mbps sans drop
 
 // 13 canaux 2,4 GHz + 25 canaux 5 GHz (incluant le canal 144) = 38 canaux valides
 constexpr std::array<uint8_t, 13> CHANNELS_2G = {
@@ -108,7 +108,7 @@ struct VideoChunkHeader {
     uint16_t payload_len;
 };
 
-// MCS 4 (16-QAM 3/4, ~43,3 Mbps PHY) + 20 MHz + SGI (400 ns) + STBC 1-stream
+// MCS 6 (64-QAM 3/4, ~65 Mbps PHY) + 20 MHz + SGI (400 ns) + STBC 1-stream
 struct RadiotapTxStbcSgi {
     uint8_t it_version = 0;
     uint8_t it_pad = 0;
@@ -116,7 +116,7 @@ struct RadiotapTxStbcSgi {
     uint32_t it_present = (1u << 19); // IEEE80211_RADIOTAP_MCS
     uint8_t mcs_known = 0x01 | 0x02 | 0x04 | 0x20; // BW | MCS | GI | STBC
     uint8_t mcs_flags = 0x00 | 0x04 | (1u << 5);   // 20 MHz | SGI (400 ns) | STBC 1-stream
-    uint8_t mcs_index = 4;                         // HT MCS4
+    uint8_t mcs_index = 6;                         // HT MCS6
 };
 
 struct Ieee80211Hdr {
@@ -191,8 +191,9 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
+    // Défaut recommandé : intra_dwell_ms = 110 ms pour débit vidéo continu
     uint64_t hop_seed = (argc > 1) ? std::stoull(argv[1], nullptr, 0) : 0x20260B0517D2ULL;
-    uint32_t intra_dwell_ms = (argc > 2) ? static_cast<uint32_t>(std::stoul(argv[2])) : 90;
+    uint32_t intra_dwell_ms = (argc > 2) ? static_cast<uint32_t>(std::stoul(argv[2])) : 110;
     bool master_tx_mode = (argc > 3 && std::string(argv[3]) == "tx");
     uint16_t udp_port = (argc > 4) ? static_cast<uint16_t>(std::stoul(argv[4])) : VIDEO_UDP_PORT;
 
@@ -549,7 +550,7 @@ int main(int argc, char* argv[]) {
     uint64_t last_hb_seen = 0;
 
     std::cout << "Liaison Vidéo + FHSS active | Mode=" << (master_tx_mode ? "MAITRE_TX" : "AUTO_SYNC")
-              << " | Traces -> video_trace.csv\n";
+              << " | IntraDwell=" << intra_dwell_ms << "ms | Traces -> video_trace.csv\n";
 
     auto flush_video_queue = [&](std::chrono::steady_clock::time_point deadline) {
         if (!master_tx_mode) return;
@@ -648,15 +649,31 @@ int main(int argc, char* argv[]) {
         auto next_wakeup = slot_start + std::chrono::milliseconds(current_dwell) + std::chrono::microseconds(corr);
         auto tx_deadline = next_wakeup - std::chrono::milliseconds(4);
 
+        // Détecte le 1er saut intra-bande après un changement de bande (retune ~43 ms)
+        uint8_t prev_idx = (next_idx == 0) ? 37 : (next_idx - 1);
+        uint8_t prev_ch = hop_sequence[prev_idx];
+        uint8_t prev_prev_idx = (prev_idx == 0) ? 37 : (prev_idx - 1);
+        bool first_hop_in_band = !band_changed && (is_5ghz(prev_ch) != is_5ghz(hop_sequence[prev_prev_idx]));
+
         if (master_tx_mode || is_locked.load(std::memory_order_relaxed)) {
             if (band_changed) {
-                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(490));
+                // Bascule inter-bande (580 ms) : attend 485 ms puis vide vidéo + double HB
+                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(485));
                 send_heartbeat();
                 flush_video_queue(slot_start + std::chrono::milliseconds(515));
                 send_heartbeat();
                 flush_video_queue(tx_deadline);
+            } else if (first_hop_in_band) {
+                // 1er saut post-bande (retune ~43 ms) : attend 46 ms puis vide vidéo + double HB
+                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(46));
+                send_heartbeat();
+                flush_video_queue(slot_start + std::chrono::milliseconds(64));
+                send_heartbeat();
+                flush_video_queue(tx_deadline);
             } else {
-                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(52));
+                // Saut intra-bande rapide (retune ~0,5 ms) : vidéo immédiate dès +3 ms
+                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(3));
+                flush_video_queue(slot_start + std::chrono::milliseconds(52));
                 send_heartbeat();
                 flush_video_queue(slot_start + std::chrono::milliseconds(64));
                 send_heartbeat();
