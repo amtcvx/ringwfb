@@ -96,6 +96,12 @@ struct ChannelStats {
     int64_t snr_sum = 0;
     bool blacklisted = false;
 
+    double avg_rssi() const {
+        return rx_packets > 0 ? static_cast<double>(rssi_sum) / rx_packets : -100.0;
+    }
+    double avg_snr() const {
+        return rx_packets > 0 ? static_cast<double>(snr_sum) / rx_packets : 0.0;
+    }
     double per() const {
         uint64_t total = rx_packets + missed_seq + rx_corrupted;
         return total > 0 ? static_cast<double>(missed_seq + rx_corrupted) / total : 0.0;
@@ -231,7 +237,7 @@ int main(int argc, char* argv[]) {
     radio->InitWrite(init_ch);
     radio->SetCcaMode(true);
 
-    // 3. Callback RX : verrouillage synchro et calcul d'erreur de phase protégé contre les paquets tardifs
+    // 3. Callback RX : verrouillage synchro et recalage de phase rapide centré sur le créneau
     auto rx_callback = [&](const Packet& pkt) {
         uint64_t rx_arrival_us = now_us();
         uint8_t idx = current_hop_idx.load(std::memory_order_relaxed);
@@ -262,7 +268,7 @@ int main(int argc, char* argv[]) {
             if (hb->magic == HB_MAGIC && hb->version == HB_VERSION) {
                 heartbeat_rx_count.fetch_add(1, std::memory_order_relaxed);
 
-                // Recalage sur l'index FHSS sans jamais reculer d'un cran sur un paquet tardif
+                // Recalage sur l'index FHSS sans reculer d'un cran sur un paquet tardif
                 uint8_t remote_idx = hb->current_hop_idx;
                 uint8_t local_idx = current_hop_idx.load(std::memory_order_relaxed);
                 if (remote_idx < 38 && (remote_idx >= local_idx || (local_idx > 30 && remote_idx < 5))) {
@@ -273,13 +279,15 @@ int main(int argc, char* argv[]) {
                 uint32_t slot_dwell = active_slot_dwell_ms.load(std::memory_order_relaxed);
                 int64_t arrival_offset_us = static_cast<int64_t>(rx_arrival_us) - static_cast<int64_t>(slot_t0);
 
+                // L'émetteur émet à 45 ms (intra-bande) ou 475 ms (inter-bande)
                 int64_t target_offset_us = (slot_dwell == INTER_BAND_DWELL_MS)
-                    ? 460000LL
-                    : static_cast<int64_t>(slot_dwell * 150);
+                    ? 475000LL
+                    : 45000LL;
                 int64_t phase_err = arrival_offset_us - target_offset_us;
 
                 if (!master_tx_mode && slot_dwell != INTER_BAND_DWELL_MS) {
-                    int64_t step = std::clamp<int64_t>(phase_err / 4, -5000, 5000);
+                    // Correction à 80 % de l'erreur (bornée à ±35 ms) pour alignement en 1 saut
+                    int64_t step = std::clamp<int64_t>((phase_err * 4) / 5, -35000, 35000);
                     phase_correction_us.store(step, std::memory_order_relaxed);
                 }
 
@@ -334,7 +342,7 @@ int main(int argc, char* argv[]) {
                     uint64_t obs = channel_stats[i].rx_packets +
                                    channel_stats[i].missed_seq +
                                    channel_stats[i].rx_corrupted;
-                    if (obs >= 20 && channel_stats[i].per() > 0.45) {
+                    if (obs >= 100 && channel_stats[i].per() > 0.85) {
                         channel_stats[i].blacklisted = true;
                     }
                     if (channel_stats[i].blacklisted) {
@@ -361,7 +369,7 @@ int main(int argc, char* argv[]) {
         }
     });
 
-    // 5. Boucle principale : FHSS regroupé par bande + Dwell adaptatif
+    // 5. Boucle principale : FHSS regroupé par bande + émission centrée
     std::array<uint8_t, sizeof(RadiotapTxStbcSgi) + sizeof(Ieee80211Hdr) + sizeof(HeartbeatPayload)> tx_frame{};
     auto* rtap = reinterpret_cast<RadiotapTxStbcSgi*>(tx_frame.data());
     auto* dot11 = reinterpret_cast<Ieee80211Hdr*>(tx_frame.data() + sizeof(RadiotapTxStbcSgi));
@@ -463,11 +471,15 @@ int main(int argc, char* argv[]) {
         }
 
         if (master_tx_mode || is_locked.load(std::memory_order_relaxed)) {
-            send_heartbeat();
-            // Sur une bascule inter-bande (550 ms), envoie un second Heartbeat 25 ms plus tard
-            // pour garantir le verrouillage bien avant la fin du créneau.
             if (band_changed) {
+                // Bascule inter-bande (550 ms) : émet à 475 ms et 500 ms (après les 445 ms de retune)
+                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(475));
+                send_heartbeat();
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                send_heartbeat();
+            } else {
+                // Saut intra-bande (80 ms) : émet à 45 ms (après les 42 ms max de retune)
+                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(45));
                 send_heartbeat();
             }
         }
@@ -479,8 +491,8 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // 6. Arrêt propre et fermeture du fichier de traces
-    std::cout << "\nArrêt de la boucle RX et fermeture de sync_trace.csv...\n";
+    // 6. Arrêt propre et affichage du bilan par canal sur les 38 fréquences
+    std::cout << "\n\nArrêt de la boucle RX et fermeture de sync_trace.csv...\n";
     if (trace_file.is_open()) {
         std::lock_guard<std::mutex> tlock(trace_mtx);
         trace_file.flush();
@@ -490,6 +502,23 @@ int main(int argc, char* argv[]) {
     radio->StopRxLoop();
     if (rx_thread.joinable()) rx_thread.join();
     if (stats_thread.joinable()) stats_thread.join();
+
+    std::cout << "\n=== Bilan spectral par canal (38 canaux) ===\n";
+    std::cout << "Idx | Canal | Bande | Paquets RX | RSSI moy | SNR moy | PER (%)\n";
+    {
+        std::lock_guard<std::mutex> lock(stats_mtx);
+        for (size_t i = 0; i < 38; ++i) {
+            uint8_t ch = hop_sequence[i];
+            const auto& st = channel_stats[i];
+            std::cout << std::setw(3) << i << " | "
+                      << std::setw(5) << int(ch) << " | "
+                      << std::setw(5) << (is_5ghz(ch) ? "5G" : "2.4G") << " | "
+                      << std::setw(10) << st.rx_packets << " | "
+                      << std::setw(8) << std::fixed << std::setprecision(1) << st.avg_rssi() << " | "
+                      << std::setw(7) << std::fixed << std::setprecision(1) << st.avg_snr() << " | "
+                      << std::setw(6) << std::fixed << std::setprecision(1) << (st.per() * 100.0) << "%\n";
+        }
+    }
 
     radio->Stop();
     radio.reset();
