@@ -48,7 +48,7 @@ constexpr std::array<uint8_t, 25> CHANNELS_5G = {
     149, 153, 157, 161, 165
 };
 
-// Durée allouée uniquement lors d'une bascule inter-bande (2.4G <-> 5G, mesurée jusqu'à ~475 ms)
+// Durée allouée uniquement lors d'une bascule inter-bande (2.4G <-> 5G, mesurée jusqu'à ~480 ms)
 constexpr uint32_t INTER_BAND_DWELL_MS = 580;
 
 constexpr std::array<uint8_t, 4> HB_MAGIC = {'O', 'I', 'P', 'C'};
@@ -148,9 +148,9 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
-    // Défaut recommandé : intra_dwell_ms = 80 ms (absorbe le 1er saut post-bande à 43 ms + sauts suivants à 0,5 ms)
+    // Défaut recommandé : intra_dwell_ms = 90 ms (double Heartbeat à 52 ms et 64 ms)
     uint64_t hop_seed = (argc > 1) ? std::stoull(argv[1], nullptr, 0) : 0x20260B0517D2ULL;
-    uint32_t intra_dwell_ms = (argc > 2) ? static_cast<uint32_t>(std::stoul(argv[2])) : 80;
+    uint32_t intra_dwell_ms = (argc > 2) ? static_cast<uint32_t>(std::stoul(argv[2])) : 90;
     bool master_tx_mode = (argc > 3 && std::string(argv[3]) == "tx");
 
     auto hop_sequence = build_band_grouped_sequence(hop_seed);
@@ -273,11 +273,11 @@ int main(int argc, char* argv[]) {
                 uint8_t local_idx = current_hop_idx.load(std::memory_order_relaxed);
                 bool was_locked = is_locked.load(std::memory_order_relaxed);
 
-                // Acquisition initiale (SEARCH -> LOCKED) : cale immédiatement le saut sur celui du TX
+                // Acquisition initiale (SEARCH -> LOCKED)
                 if (!master_tx_mode && !was_locked && remote_idx < 38) {
                     current_hop_idx.store(remote_idx, std::memory_order_relaxed);
                     is_locked.store(true, std::memory_order_relaxed);
-                    last_slot_start_us.store(rx_arrival_us - 55000ULL, std::memory_order_relaxed);
+                    last_slot_start_us.store(rx_arrival_us - 58000ULL, std::memory_order_relaxed);
                     phase_correction_us.store(0, std::memory_order_relaxed);
                     force_wakeup_now.store(true, std::memory_order_relaxed);
                 } else if (remote_idx < 38 && (remote_idx >= local_idx || (local_idx > 30 && remote_idx < 5))) {
@@ -288,15 +288,15 @@ int main(int argc, char* argv[]) {
                 uint32_t slot_dwell = active_slot_dwell_ms.load(std::memory_order_relaxed);
                 int64_t arrival_offset_us = static_cast<int64_t>(rx_arrival_us) - static_cast<int64_t>(slot_t0);
 
-                // L'émetteur émet à 55 ms (intra-bande) ou 500 ms (inter-bande)
+                // Centre des deux Heartbeats : 58 ms (intra-bande) ou 500 ms (inter-bande)
                 int64_t target_offset_us = (slot_dwell == INTER_BAND_DWELL_MS)
                     ? 500000LL
-                    : 55000LL;
+                    : 58000LL;
                 int64_t phase_err = was_locked ? (arrival_offset_us - target_offset_us) : 0;
 
-                // Corrige la phase en régime verrouillé si le paquet correspond au slot actif
-                if (!master_tx_mode && was_locked && remote_idx == local_idx) {
-                    int64_t step = std::clamp<int64_t>((phase_err * 4) / 5, -35000, 35000);
+                // On recale sur le premier HB reçu dans le slot (si |phase_err| < 15 ms)
+                if (!master_tx_mode && was_locked && remote_idx == local_idx && std::abs(phase_err) < 15000) {
+                    int64_t step = std::clamp<int64_t>((phase_err * 3) / 4, -20000, 20000);
                     phase_correction_us.store(step, std::memory_order_relaxed);
                 }
 
@@ -378,7 +378,7 @@ int main(int argc, char* argv[]) {
         }
     });
 
-    // 5. Boucle principale : FHSS regroupé par bande + émission centrée
+    // 5. Boucle principale : FHSS regroupé par bande + double Heartbeat intra-bande
     std::array<uint8_t, sizeof(RadiotapTxStbcSgi) + sizeof(Ieee80211Hdr) + sizeof(HeartbeatPayload)> tx_frame{};
     auto* rtap = reinterpret_cast<RadiotapTxStbcSgi*>(tx_frame.data());
     auto* dot11 = reinterpret_cast<Ieee80211Hdr*>(tx_frame.data() + sizeof(RadiotapTxStbcSgi));
@@ -481,12 +481,14 @@ int main(int argc, char* argv[]) {
 
         if (master_tx_mode || is_locked.load(std::memory_order_relaxed)) {
             if (band_changed) {
-                // Bascule inter-bande (580 ms) : un seul Heartbeat centré à 500 ms (après les 475 ms max de retune)
+                // Bascule inter-bande (580 ms) : Heartbeat centré à 500 ms
                 std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(500));
                 send_heartbeat();
             } else {
-                // Saut intra-bande (80 ms) : émission centrée à 55 ms (marge de 12 ms après le retune de 43 ms)
-                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(55));
+                // Saut intra-bande (90 ms) : double Heartbeat à 52 ms et 64 ms
+                std::this_thread::sleep_until(slot_start + std::chrono::milliseconds(52));
+                send_heartbeat();
+                std::this_thread::sleep_for(std::chrono::milliseconds(12));
                 send_heartbeat();
             }
         }
@@ -498,7 +500,7 @@ int main(int argc, char* argv[]) {
         while (g_running.load(std::memory_order_relaxed) &&
                std::chrono::steady_clock::now() < next_wakeup) {
             if (force_wakeup_now.exchange(false, std::memory_order_relaxed)) {
-                uint32_t remaining_ms = (intra_dwell_ms > 55) ? (intra_dwell_ms - 55) : 25;
+                uint32_t remaining_ms = (intra_dwell_ms > 58) ? (intra_dwell_ms - 58) : 32;
                 next_wakeup = std::chrono::steady_clock::now() + std::chrono::milliseconds(remaining_ms);
             }
             std::this_thread::sleep_for(std::chrono::microseconds(500));
