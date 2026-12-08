@@ -14,6 +14,9 @@ gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,format=I420,width=1280,he
   rtph265pay config-interval=1 mtu=1400 ! udpsink host=127.0.0.1 port=5600 sync=false async=false
 
 */
+/*
+g++ -std=c++20 -O3 -march=native fhss_node.cpp -I../devourer/src ../devourer/build/libdevourer.a $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_node
+*/
 
 #include <iostream>
 #include <iomanip>
@@ -33,6 +36,7 @@ gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,format=I420,width=1280,he
 #include "logger.h"
 #include "WiFiDriver.h"
 #include "RxPacket.h"
+#include "TxMode.h"
 
 std::atomic<bool> running{true};
 IRadio* g_radio = nullptr;
@@ -49,22 +53,18 @@ enum PacketType : uint8_t {
     PKT_VIDEO_RTP = 0x02
 };
 
+// Radiotap rate-less TX_FLAGS (10B, le débit MCS3/SGI/STBC vient de SetTxMode)
+// + 802.11 Probe-Request (24B, FC=0x40 0x00 accepté sans NAK en mode monitor) + FHSS (8B)
 struct __attribute__((packed)) FhssHeader {
-    // --- Radiotap Header (11 octets) : 20 MHz + Short GI (400ns) + STBC (2 antennes) ---
-    uint8_t  rt_version = 0;
-    uint8_t  rt_pad     = 0;
-    uint16_t rt_len     = 11;
-    uint32_t rt_present = 0x00080000;  // Bit 19 : IEEE80211_RADIOTAP_MCS
-    uint8_t  mcs_known  = 0x27;        // BW (0x01) + MCS (0x02) + GI (0x04) + STBC (0x20)
-    uint8_t  mcs_flags  = 0x14;        // 20 MHz (0x00) + Short GI (0x04) + 1 flux STBC (0x10)
-    uint8_t  mcs_index  = 3;           // MCS 3 (1 flux sur les 2 antennes, 28.9 Mbps bruts)
+    // --- Radiotap Header (10 octets, identique à examples/tx/main.cpp) ---
+    uint8_t  rt[10]     = {0x00, 0x00, 0x0a, 0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x00};
 
-    // --- IEEE 802.11 Data Header (24 octets) ---
-    uint8_t  fc[2]      = {0x08, 0x00};
+    // --- IEEE 802.11 Mgmt Probe-Request Header (24 octets) ---
+    uint8_t  fc[2]      = {0x40, 0x00}; // Type: Mgmt, Subtype: Probe Request (jamais NAKé)
     uint16_t duration   = 0;
     uint8_t  addr1[6]   = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-    uint8_t  addr2[6]   = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC};
-    uint8_t  addr3[6]   = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC};
+    uint8_t  addr2[6]   = {0x57, 0x42, 0x75, 0x05, 0xD6, 0x00};
+    uint8_t  addr3[6]   = {0x57, 0x42, 0x75, 0x05, 0xD6, 0x00};
     uint16_t seq_ctrl   = 0;
 
     // --- En-tête FHSS & Heartbeat (8 octets) ---
@@ -154,7 +154,25 @@ int main(int argc, char* argv[]) {
 
             radio->InitWrite(SelectedChannel{hop_table[0], 0, CHANNEL_WIDTH_20});
             radio->SetCcaMode(true);
-            std::cerr << "[TX] Prêt. Saut FHSS actif sur 38 canaux 20 MHz (STBC + SGI).\n";
+
+            // Configuration native TxMode : HT MCS 3 + 20 MHz + SGI + STBC (2 antennes)
+            devourer::TxMode tx_mode;
+            tx_mode.mode   = devourer::TxMode::Mode::HT;
+            tx_mode.ht_mcs = 3;
+            tx_mode.bw_mhz = 20;
+            tx_mode.sgi    = true;
+            tx_mode.stbc   = true;
+            radio->SetTxMode(tx_mode);
+
+            // Pompe d'événements libusb indispensable pour recycler les URBs TX asynchrones
+            std::thread usb_pump([&]() {
+                while (running) {
+                    timeval utv{0, 50000};
+                    libusb_handle_events_timeout_completed(ctx, &utv, nullptr);
+                }
+            });
+
+            std::cerr << "[TX] Prêt. Saut FHSS actif sur 38 canaux 20 MHz (MCS3 + STBC + SGI).\n";
 
             std::thread hopper([&]() {
                 FhssHeader hb_hdr;
@@ -197,6 +215,7 @@ int main(int argc, char* argv[]) {
                 radio->send_packet(buf.data(), total_len);
             }
             hopper.join();
+            usb_pump.join();
         } else if (mode == "rx") {
             // ==================== PC 2 : RÉCEPTEUR ====================
             inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
@@ -206,6 +225,7 @@ int main(int argc, char* argv[]) {
             std::atomic<int64_t> last_rx_us{0};
             std::atomic<int64_t> next_hop_us{0};
 
+            std::atomic<uint64_t> stats_raw_pkts{0}; // Tout trafic 802.11 capté (diagnostic)
             std::atomic<uint64_t> stats_rx_pkts{0};
             std::atomic<uint64_t> stats_lost_pkts{0};
             std::atomic<uint64_t> stats_video_bytes{0};
@@ -222,8 +242,12 @@ int main(int argc, char* argv[]) {
             };
 
             auto on_packet = [&](const Packet& pkt) {
+                if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX)
+                    return;
+                stats_raw_pkts.fetch_add(1);
+
                 const size_t fcs_len = pkt.RxAtrib.fcs_present ? 4 : 0;
-                const size_t rx_hdr_len = 24 + 8;
+                const size_t rx_hdr_len = 24 + 8; // 802.11 (24B) + FHSS (8B)
 
                 if (pkt.Data.size() >= rx_hdr_len + fcs_len && !pkt.RxAtrib.crc_err) {
                     uint16_t magic = 0;
@@ -294,6 +318,7 @@ int main(int argc, char* argv[]) {
 
             std::thread stats_printer([&]() {
                 while (running) {
+                    uint64_t raw     = stats_raw_pkts.exchange(0);
                     uint64_t rx      = stats_rx_pkts.exchange(0);
                     uint64_t lost    = stats_lost_pkts.exchange(0);
                     uint64_t bytes   = stats_video_bytes.exchange(0);
@@ -309,7 +334,7 @@ int main(int argc, char* argv[]) {
 
                     std::cerr << "\r[" << (locked.load() ? "LOCKED" : "SCAN  ") << "] "
                               << "CH: " << std::setw(3) << static_cast<int>(hop_table[current_hop.load()]) << " | "
-                              << "RX: " << std::setw(4) << rx << " pkt/s | "
+                              << "RX: " << std::setw(4) << rx << "/" << std::setw(4) << raw << " | "
                               << "Perte: " << std::fixed << std::setprecision(1) << std::setw(5) << loss_pct << "% | "
                               << "RSSI A/B: " << std::setw(3) << avg_a << "/" << std::setw(3) << avg_b << " | "
                               << "Video: " << std::setprecision(0) << std::setw(4) << kbps << " kbps   "
