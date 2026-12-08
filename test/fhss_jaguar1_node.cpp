@@ -224,6 +224,7 @@ int main(int argc, char* argv[]) {
     std::atomic<int8_t> cached_thermal_delta{0};
 
     std::atomic<bool> is_locked{master_tx_mode};
+    std::atomic<bool> force_wakeup_now{false};
     std::atomic<uint64_t> last_slot_start_us{now_us()};
     std::atomic<uint32_t> active_slot_dwell_ms{intra_dwell_ms};
     std::atomic<int64_t> phase_correction_us{0};
@@ -237,7 +238,7 @@ int main(int argc, char* argv[]) {
     radio->InitWrite(init_ch);
     radio->SetCcaMode(true);
 
-    // 3. Callback RX : verrouillage synchro et recalage de phase sur tous les créneaux actifs
+    // 3. Callback RX : verrouillage synchro immédiat à l'acquisition + suivi de phase
     auto rx_callback = [&](const Packet& pkt) {
         uint64_t rx_arrival_us = now_us();
         uint8_t idx = current_hop_idx.load(std::memory_order_relaxed);
@@ -268,10 +269,18 @@ int main(int argc, char* argv[]) {
             if (hb->magic == HB_MAGIC && hb->version == HB_VERSION) {
                 heartbeat_rx_count.fetch_add(1, std::memory_order_relaxed);
 
-                // Recalage sur l'index FHSS sans reculer sur un paquet tardif
                 uint8_t remote_idx = hb->current_hop_idx;
                 uint8_t local_idx = current_hop_idx.load(std::memory_order_relaxed);
-                if (remote_idx < 38 && (remote_idx >= local_idx || (local_idx > 30 && remote_idx < 5))) {
+                bool was_locked = is_locked.load(std::memory_order_relaxed);
+
+                // Acquisition initiale (SEARCH -> LOCKED) : cale immédiatement le saut sur celui du TX
+                if (!master_tx_mode && !was_locked && remote_idx < 38) {
+                    current_hop_idx.store(remote_idx, std::memory_order_relaxed);
+                    is_locked.store(true, std::memory_order_relaxed);
+                    last_slot_start_us.store(rx_arrival_us - 55000ULL, std::memory_order_relaxed);
+                    phase_correction_us.store(0, std::memory_order_relaxed);
+                    force_wakeup_now.store(true, std::memory_order_relaxed);
+                } else if (remote_idx < 38 && (remote_idx >= local_idx || (local_idx > 30 && remote_idx < 5))) {
                     current_hop_idx.store(remote_idx, std::memory_order_relaxed);
                 }
 
@@ -283,10 +292,10 @@ int main(int argc, char* argv[]) {
                 int64_t target_offset_us = (slot_dwell == INTER_BAND_DWELL_MS)
                     ? 500000LL
                     : 55000LL;
-                int64_t phase_err = arrival_offset_us - target_offset_us;
+                int64_t phase_err = was_locked ? (arrival_offset_us - target_offset_us) : 0;
 
-                // Corrige la phase sur tous les créneaux (intra et inter-bande) si le paquet correspond au slot actif
-                if (!master_tx_mode && remote_idx == local_idx) {
+                // Corrige la phase en régime verrouillé si le paquet correspond au slot actif
+                if (!master_tx_mode && was_locked && remote_idx == local_idx) {
                     int64_t step = std::clamp<int64_t>((phase_err * 4) / 5, -35000, 35000);
                     phase_correction_us.store(step, std::memory_order_relaxed);
                 }
@@ -484,8 +493,15 @@ int main(int argc, char* argv[]) {
 
         int64_t corr = phase_correction_us.exchange(0, std::memory_order_relaxed);
         auto next_wakeup = slot_start + std::chrono::milliseconds(current_dwell) + std::chrono::microseconds(corr);
-        if (next_wakeup > std::chrono::steady_clock::now()) {
-            std::this_thread::sleep_until(next_wakeup);
+
+        // Attente interrompable par l'acquisition initiale (SEARCH -> LOCKED)
+        while (g_running.load(std::memory_order_relaxed) &&
+               std::chrono::steady_clock::now() < next_wakeup) {
+            if (force_wakeup_now.exchange(false, std::memory_order_relaxed)) {
+                uint32_t remaining_ms = (intra_dwell_ms > 55) ? (intra_dwell_ms - 55) : 25;
+                next_wakeup = std::chrono::steady_clock::now() + std::chrono::milliseconds(remaining_ms);
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
         }
     }
 
