@@ -289,15 +289,22 @@ public:
                 const int64_t  phase_trim  = _tsfl_phase_err_us.load(std::memory_order_acquire);
                 const int64_t  now_us      = static_cast<int64_t>(_log.NowUs());
 
-                // Vérifie le timeout réel depuis le dernier hb_hit reçu par radio (22 slots = 440 ms)
+                // Décroche si aucun Heartbeat n'est reçu pendant 25 slots (500 ms)
                 const int64_t since_last_hb_us = (now_us > last_hb_us) ? (now_us - last_hb_us) : 0;
-                if (since_last_hb_us > 22 * slot_us) {
+                if (since_last_hb_us > 25 * slot_us) {
                     _locked.store(false, std::memory_order_release);
                     _tsfl_ref_valid.store(false, std::memory_order_release);
+                    _waiting_band_entry.store(false, std::memory_order_release);
                     last_tuned_abs = UINT64_MAX;
                     _log.WriteEvent(
                         "{\"ts_us\":%llu,\"role\":\"rx\",\"event\":\"sync_lost\",\"state\":\"hunt\"}\n",
                         static_cast<unsigned long long>(now_us));
+                    continue;
+                }
+
+                // Si le RX vient de basculer de bande et attend le premier Heartbeat rapide (slot 2 ou 15)
+                if (_waiting_band_entry.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(500));
                     continue;
                 }
 
@@ -311,6 +318,38 @@ public:
                                           : (anchor_abs + 1);
                 }
 
+                const uint64_t c_id = (target_abs_slot / TOTAL_CHANNELS) + 1;
+                const uint8_t  slot = static_cast<uint8_t>(target_abs_slot % TOTAL_CHANNELS);
+
+                // Transition de bande détectée (slot 0 ou slot 13) : bascule et se cale en embuscade sur slot 2 ou 15
+                if (slot == 0 || slot == BAND_24G_COUNT) {
+                    _engine.BuildCycleSequence(c_id, seq);
+                    // Effectue la bascule physique de bande sur le slot 0 (ou 13) puis se place sur le slot 2 (ou 15)
+                    const uint8_t entry_slot = static_cast<uint8_t>(slot + 2);
+                    const auto &ch_first = CHANNEL_TABLE[seq[slot]];
+                    const auto &ch_entry = CHANNEL_TABLE[seq[entry_slot]];
+
+                    auto t0 = std::chrono::steady_clock::now();
+                    _radio.FastRetune(ch_first.ieee_chan, true);
+                    _radio.FastRetune(ch_entry.ieee_chan, true);
+                    auto retune_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t0).count();
+
+                    const uint64_t entry_abs_slot = (c_id - 1) * TOTAL_CHANNELS + entry_slot;
+                    last_tuned_abs = entry_abs_slot;
+                    _waiting_band_entry.store(true, std::memory_order_release);
+
+                    _log.WriteEvent(
+                        "{\"ts_us\":%llu,\"role\":\"rx\",\"event\":\"hop_band_trap\",\"cycle\":%llu,"
+                        "\"band\":\"%s\",\"slot\":%u,\"ch\":%u,\"freq_mhz\":%u,\"retune_us\":%lld}\n",
+                        static_cast<unsigned long long>(_log.NowUs()),
+                        static_cast<unsigned long long>(c_id),
+                        (ch_entry.band_id == 0) ? "2.4G" : "5.0G",
+                        entry_slot, ch_entry.ieee_chan, ch_entry.freq_mhz,
+                        static_cast<long long>(retune_us));
+                    continue;
+                }
+
                 const int64_t target_hb_arrival_us = eff_anchor +
                     static_cast<int64_t>((target_abs_slot - anchor_abs) * slot_us);
                 const int64_t wake_us = target_hb_arrival_us - PRE_ARRIVAL_LEAD_US;
@@ -320,9 +359,6 @@ public:
                     std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
                 }
 
-                const uint64_t c_id = (target_abs_slot / TOTAL_CHANNELS) + 1;
-                const uint8_t  slot = static_cast<uint8_t>(target_abs_slot % TOTAL_CHANNELS);
-
                 _engine.BuildCycleSequence(c_id, seq);
                 const auto &ch = CHANNEL_TABLE[seq[slot]];
 
@@ -330,14 +366,6 @@ public:
                 _radio.FastRetune(ch.ieee_chan, true);
                 auto retune_us = std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - t0).count();
-
-                // Sur changement de bande (slot 0 ou 13), avance l'ancre de la durée réelle de bascule TX (~240 ms)
-                if (retune_us > 10000 && (slot == 0 || slot == BAND_24G_COUNT)) {
-                    constexpr int64_t TX_BAND_SWITCH_DURATION_US = 240000;
-                    _anchor_abs_slot.store(target_abs_slot + 1, std::memory_order_release);
-                    _anchor_time_us.store(anchor_us + static_cast<int64_t>((target_abs_slot - anchor_abs) * slot_us) + TX_BAND_SWITCH_DURATION_US,
-                                          std::memory_order_release);
-                }
 
                 last_tuned_abs = target_abs_slot;
 
@@ -353,6 +381,7 @@ public:
                     static_cast<long long>(phase_trim));
             } else {
                 last_tuned_abs = UINT64_MAX;
+                _waiting_band_entry.store(false, std::memory_order_release);
                 _engine.BuildCycleSequence(hunt_cycle, seq);
                 uint8_t seq_pos = static_cast<uint8_t>(hunt_cursor);
                 const auto &ch = CHANNEL_TABLE[seq[seq_pos]];
@@ -428,19 +457,15 @@ private:
         const uint32_t hw_tsfl     = pkt.RxAtrib.tsfl;
         const int64_t  slot_us     = _slot_duration_us.load(std::memory_order_acquire);
 
-        // Slots de transition lente (0, 1 en 2.4G et 13, 14 en 5G)
+        const bool was_trapped = _waiting_band_entry.exchange(false, std::memory_order_acq_rel);
         const bool is_band_transition_slot =
             (hb.slot_idx == 0 || hb.slot_idx == 1 ||
              hb.slot_idx == BAND_24G_COUNT || hb.slot_idx == BAND_24G_COUNT + 1);
 
-        // Premier slot rapide après changement de bande : réinitialise la référence tsfl
-        const bool is_band_reanchor_slot =
-            (hb.slot_idx == 2 || hb.slot_idx == BAND_24G_COUNT + 2);
-
         int64_t raw_err_us = 0;
         int64_t filtered_err_us = _tsfl_phase_err_us.load(std::memory_order_acquire);
 
-        if (!_tsfl_ref_valid.exchange(true, std::memory_order_acq_rel) || is_band_reanchor_slot) {
+        if (!_tsfl_ref_valid.exchange(true, std::memory_order_acq_rel) || was_trapped) {
             _ref_tsfl.store(hw_tsfl, std::memory_order_release);
             _ref_abs_slot.store(rx_abs_slot, std::memory_order_release);
             if (!_locked.load(std::memory_order_acquire)) {
@@ -462,12 +487,11 @@ private:
             _ref_abs_slot.store(rx_abs_slot, std::memory_order_release);
         }
 
-        // Met à jour le témoin de vie radio sur tout hb_hit
         _last_real_hb_us.store(static_cast<int64_t>(rx_host_us), std::memory_order_release);
 
-        // Met à jour l'ancre temporelle de prédiction sur les slots stables (2..12 et 15..37)
+        // Ré-ancre l'horloge sur le slot d'entrée de bande (slot 2 ou 15) et sur tous les slots stables
         const bool was_locked = _locked.load(std::memory_order_acquire);
-        if (!was_locked || !is_band_transition_slot) {
+        if (!was_locked || was_trapped || !is_band_transition_slot) {
             constexpr int64_t USB_REAP_LATENCY_US = 350;
             _anchor_abs_slot.store(rx_abs_slot, std::memory_order_release);
             _anchor_time_us.store(static_cast<int64_t>(rx_host_us) - USB_REAP_LATENCY_US, std::memory_order_release);
@@ -495,6 +519,7 @@ private:
     FhssSequenceEngine _engine;
     std::atomic<bool>     _stop{false};
     std::atomic<bool>     _locked{false};
+    std::atomic<bool>     _waiting_band_entry{false};
     std::atomic<bool>     _tsfl_ref_valid{false};
     std::atomic<uint32_t> _ref_tsfl{0};
     std::atomic<uint64_t> _ref_abs_slot{0};
