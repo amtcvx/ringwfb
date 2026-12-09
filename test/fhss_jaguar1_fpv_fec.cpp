@@ -28,7 +28,6 @@ gst-launch-1.0 \
   autovideosink sync=false
 
 */
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -986,8 +985,10 @@ private:
 
             raw_err_us = static_cast<int64_t>(dt_tsfl_u32) - expected_dt;
 
-            if (raw_err_us > -slot_us / 2 && raw_err_us < slot_us / 2) {
+            if (raw_err_us > -2500 && raw_err_us < 2500) {
                 filtered_err_us = (3 * filtered_err_us + raw_err_us) / 4;
+                if (filtered_err_us > 800) filtered_err_us = 800;
+                if (filtered_err_us < -800) filtered_err_us = -800;
                 _tsfl_phase_err_us.store(filtered_err_us, std::memory_order_release);
             }
             _ref_tsfl.store(hw_tsfl, std::memory_order_release);
