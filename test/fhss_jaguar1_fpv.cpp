@@ -11,7 +11,7 @@ sans ordre de démarrage
 gst-launch-1.0 \
   videotestsrc is-live=true ! \
   video/x-raw,format=I420,width=1280,height=720,framerate=30/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=3000 key-int-max=30 \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=3000 key-int-max=15 \
     option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=3000:vbv-bufsize=450" ! \
   rtph265pay config-interval=1 mtu=1400 ! \
   udpsink host=127.0.0.1 port=5000 sync=false async=false
@@ -670,15 +670,22 @@ private:
         std::memcpy(&hb, body, sizeof(hb));
         if (hb.cycle_id == 0) return;
 
+        const bool is_band_transition_slot =
+            (hb.slot_idx == 0 || hb.slot_idx == 1 ||
+             hb.slot_idx == BAND_24G_COUNT || hb.slot_idx == BAND_24G_COUNT + 1);
+
+        // Ignore tout Heartbeat tardif sur les slots lents (0, 1, 13, 14) si déjà verrouillé
+        const bool was_locked = _locked.load(std::memory_order_acquire);
+        if (was_locked && is_band_transition_slot) {
+            return;
+        }
+
         const uint64_t rx_host_us  = _log.NowUs();
         const uint64_t rx_abs_slot = (hb.cycle_id - 1) * TOTAL_CHANNELS + hb.slot_idx;
         const uint32_t hw_tsfl     = pkt.RxAtrib.tsfl;
         const int64_t  slot_us     = _slot_duration_us.load(std::memory_order_acquire);
 
         const bool was_trapped = _waiting_band_entry.exchange(false, std::memory_order_acq_rel);
-        const bool is_band_transition_slot =
-            (hb.slot_idx == 0 || hb.slot_idx == 1 ||
-             hb.slot_idx == BAND_24G_COUNT || hb.slot_idx == BAND_24G_COUNT + 1);
 
         int64_t raw_err_us = 0;
         int64_t filtered_err_us = _tsfl_phase_err_us.load(std::memory_order_acquire);
@@ -686,7 +693,7 @@ private:
         if (!_tsfl_ref_valid.exchange(true, std::memory_order_acq_rel) || was_trapped) {
             _ref_tsfl.store(hw_tsfl, std::memory_order_release);
             _ref_abs_slot.store(rx_abs_slot, std::memory_order_release);
-            if (!_locked.load(std::memory_order_acquire)) {
+            if (!was_locked) {
                 filtered_err_us = 0;
                 _tsfl_phase_err_us.store(0, std::memory_order_release);
             }
@@ -707,7 +714,6 @@ private:
 
         _last_real_hb_us.store(static_cast<int64_t>(rx_host_us), std::memory_order_release);
 
-        const bool was_locked = _locked.load(std::memory_order_acquire);
         if (!was_locked || was_trapped || !is_band_transition_slot) {
             constexpr int64_t USB_REAP_LATENCY_US = 350;
             _anchor_abs_slot.store(rx_abs_slot, std::memory_order_release);
