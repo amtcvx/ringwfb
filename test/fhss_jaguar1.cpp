@@ -283,14 +283,15 @@ public:
 
         while (!_stop.load(std::memory_order_acquire)) {
             if (_locked.load(std::memory_order_acquire)) {
-                const uint64_t anchor_abs = _anchor_abs_slot.load(std::memory_order_acquire);
-                const int64_t  anchor_us  = _anchor_time_us.load(std::memory_order_acquire);
-                const int64_t  phase_trim = _tsfl_phase_err_us.load(std::memory_order_acquire);
-                const int64_t  now_us     = static_cast<int64_t>(_log.NowUs());
+                const uint64_t anchor_abs  = _anchor_abs_slot.load(std::memory_order_acquire);
+                const int64_t  anchor_us   = _anchor_time_us.load(std::memory_order_acquire);
+                const int64_t  last_hb_us  = _last_real_hb_us.load(std::memory_order_acquire);
+                const int64_t  phase_trim  = _tsfl_phase_err_us.load(std::memory_order_acquire);
+                const int64_t  now_us      = static_cast<int64_t>(_log.NowUs());
 
-                // Tolérance de 25 slots (500 ms) pour franchir sereinement le changement de bande (~200 ms)
-                const int64_t since_last_hb_us = (now_us > anchor_us) ? (now_us - anchor_us) : 0;
-                if (since_last_hb_us > 25 * slot_us) {
+                // Vérifie le timeout réel depuis le dernier hb_hit reçu par radio (22 slots = 440 ms)
+                const int64_t since_last_hb_us = (now_us > last_hb_us) ? (now_us - last_hb_us) : 0;
+                if (since_last_hb_us > 22 * slot_us) {
                     _locked.store(false, std::memory_order_release);
                     _tsfl_ref_valid.store(false, std::memory_order_release);
                     last_tuned_abs = UINT64_MAX;
@@ -330,10 +331,12 @@ public:
                 auto retune_us = std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - t0).count();
 
-                // Recale l'horloge locale du RX après les 2 sauts lents de changement de bande
-                if (retune_us > 10000) {
-                    _anchor_abs_slot.store(target_abs_slot, std::memory_order_release);
-                    _anchor_time_us.store(static_cast<int64_t>(_log.NowUs()), std::memory_order_release);
+                // Sur changement de bande (slot 0 ou 13), avance l'ancre de la durée réelle de bascule TX (~240 ms)
+                if (retune_us > 10000 && (slot == 0 || slot == BAND_24G_COUNT)) {
+                    constexpr int64_t TX_BAND_SWITCH_DURATION_US = 240000;
+                    _anchor_abs_slot.store(target_abs_slot + 1, std::memory_order_release);
+                    _anchor_time_us.store(anchor_us + static_cast<int64_t>((target_abs_slot - anchor_abs) * slot_us) + TX_BAND_SWITCH_DURATION_US,
+                                          std::memory_order_release);
                 }
 
                 last_tuned_abs = target_abs_slot;
@@ -425,19 +428,25 @@ private:
         const uint32_t hw_tsfl     = pkt.RxAtrib.tsfl;
         const int64_t  slot_us     = _slot_duration_us.load(std::memory_order_acquire);
 
-        // Les 2 premiers slots de chaque bande (0, 1 et 13, 14) portent la latence USB de basculement
+        // Slots de transition lente (0, 1 en 2.4G et 13, 14 en 5G)
         const bool is_band_transition_slot =
             (hb.slot_idx == 0 || hb.slot_idx == 1 ||
              hb.slot_idx == BAND_24G_COUNT || hb.slot_idx == BAND_24G_COUNT + 1);
 
+        // Premier slot rapide après changement de bande : réinitialise la référence tsfl
+        const bool is_band_reanchor_slot =
+            (hb.slot_idx == 2 || hb.slot_idx == BAND_24G_COUNT + 2);
+
         int64_t raw_err_us = 0;
         int64_t filtered_err_us = _tsfl_phase_err_us.load(std::memory_order_acquire);
 
-        if (!_tsfl_ref_valid.exchange(true, std::memory_order_acq_rel)) {
+        if (!_tsfl_ref_valid.exchange(true, std::memory_order_acq_rel) || is_band_reanchor_slot) {
             _ref_tsfl.store(hw_tsfl, std::memory_order_release);
             _ref_abs_slot.store(rx_abs_slot, std::memory_order_release);
-            filtered_err_us = 0;
-            _tsfl_phase_err_us.store(0, std::memory_order_release);
+            if (!_locked.load(std::memory_order_acquire)) {
+                filtered_err_us = 0;
+                _tsfl_phase_err_us.store(0, std::memory_order_release);
+            }
         } else if (!is_band_transition_slot) {
             const uint32_t dt_tsfl_u32 = hw_tsfl - _ref_tsfl.load(std::memory_order_acquire);
             const uint64_t d_slots     = rx_abs_slot - _ref_abs_slot.load(std::memory_order_acquire);
@@ -453,7 +462,10 @@ private:
             _ref_abs_slot.store(rx_abs_slot, std::memory_order_release);
         }
 
-        // Ne met à jour l'ancre temporelle que sur les slots stables intra-bande (ou au tout premier accrochage)
+        // Met à jour le témoin de vie radio sur tout hb_hit
+        _last_real_hb_us.store(static_cast<int64_t>(rx_host_us), std::memory_order_release);
+
+        // Met à jour l'ancre temporelle de prédiction sur les slots stables (2..12 et 15..37)
         const bool was_locked = _locked.load(std::memory_order_acquire);
         if (!was_locked || !is_band_transition_slot) {
             constexpr int64_t USB_REAP_LATENCY_US = 350;
@@ -490,6 +502,7 @@ private:
     std::atomic<int64_t>  _slot_duration_us{20000};
     std::atomic<uint64_t> _anchor_abs_slot{0};
     std::atomic<int64_t>  _anchor_time_us{0};
+    std::atomic<int64_t>  _last_real_hb_us{0};
 };
 
 static Jaguar1FhssTransceiver *g_xcvr = nullptr;
