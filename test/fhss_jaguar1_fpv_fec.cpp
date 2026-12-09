@@ -28,7 +28,7 @@ gst-launch-1.0 \
 
 */
 
-
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -89,6 +89,43 @@ static constexpr ChannelEntry CHANNEL_TABLE[TOTAL_CHANNELS] = {
     {149, 5745, 1}, {153, 5765, 1}, {157, 5785, 1}, {161, 5805, 1},
     {165, 5825, 1}
 };
+static inline uint8_t gf256_mul(uint8_t a, uint8_t b) {
+    uint8_t p = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (b & 1) p ^= a;
+        bool hi = (a & 0x80) != 0;
+        a <<= 1;
+        if (hi) a ^= 0x1D; // Polynôme primitif x^8 + x^4 + x^3 + x^2 + 1
+        b >>= 1;
+    }
+    return p;
+}
+
+static inline uint8_t gf256_pow2(int exp) {
+    uint8_t r = 1;
+    for (int i = 0; i < exp; ++i) r = gf256_mul(r, 2);
+    return r;
+}
+
+static inline uint8_t gf256_inv(uint8_t a) {
+    if (a == 0) return 0;
+    uint8_t r = 1;
+    uint8_t base = a;
+    uint8_t exp = 254;
+    while (exp > 0) {
+        if (exp & 1) r = gf256_mul(r, base);
+        base = gf256_mul(base, base);
+        exp >>= 1;
+    }
+    return r;
+}
+
+static inline uint16_t gf256_mul16(uint16_t val, uint8_t coeff) {
+    uint8_t lo = gf256_mul(static_cast<uint8_t>(val & 0xFF), coeff);
+    uint8_t hi = gf256_mul(static_cast<uint8_t>((val >> 8) & 0xFF), coeff);
+    return static_cast<uint16_t>(lo) | (static_cast<uint16_t>(hi) << 8);
+}
+
 class JsonTraceLogger {
 public:
     explicit JsonTraceLogger(const char *filepath) {
@@ -165,14 +202,12 @@ public:
         for (uint8_t i = 0; i < BAND_24G_COUNT; ++i) idx_24g[i] = i;
         for (uint8_t i = 0; i < BAND_5G_COUNT; ++i)  idx_5g[i]  = static_cast<uint8_t>(BAND_24G_COUNT + i);
 
-        // Mélange strict des 13 premiers slots (Bande 0 : 2,4 GHz)
         for (int i = static_cast<int>(BAND_24G_COUNT) - 1; i > 0; --i) {
             uint64_t rnd = siphash24(_k0, _k1, cycle_id, 0, static_cast<uint64_t>(i));
             int j = static_cast<int>(rnd % static_cast<uint64_t>(i + 1));
             std::swap(idx_24g[i], idx_24g[j]);
         }
 
-        // Mélange strict des 25 slots suivants (Bande 1 : 5 GHz)
         for (int i = static_cast<int>(BAND_5G_COUNT) - 1; i > 0; --i) {
             uint64_t rnd = siphash24(_k0, _k1, cycle_id, 1, static_cast<uint64_t>(i));
             int j = static_cast<int>(rnd % static_cast<uint64_t>(i + 1));
@@ -220,8 +255,8 @@ struct HeartbeatFrame {
 struct VideoChunkHeader {
     uint32_t magic       = 0x4A473156; // "JG1V"
     uint32_t block_id    = 0;
-    uint8_t  block_idx   = 0; // 0..7 = données RTP, 8..9 = parité FEC XOR
-    uint16_t payload_len = 0; // Taille réelle (ou XOR des tailles pour la parité)
+    uint8_t  block_idx   = 0; // 0..7 = données RTP, 8 = P0 (XOR), 9 = P1 (GF256)
+    uint16_t payload_len = 0; // Taille réelle (ou parité de taille)
     uint16_t air_len     = 0; // Taille transmise sur l'interface radio
 };
 
@@ -328,17 +363,21 @@ public:
             uint32_t block_id;
             uint8_t  block_idx;
             uint16_t payload_len;
+            uint64_t ready_slot;
             std::vector<uint8_t> data;
         };
 
         std::deque<TxAirItem> air_queue;
         uint32_t cur_block_id   = 1;
         uint8_t  cur_block_idx  = 0;
-        uint16_t parity_xor_len = 0;
+        uint16_t p0_xor_len     = 0;
+        uint16_t p1_gf_len      = 0;
         uint16_t parity_max_len = 0;
-        std::array<uint8_t, MAX_RTP_MTU> parity_buf{};
+        std::array<uint8_t, MAX_RTP_MTU> p0_buf{};
+        std::array<uint8_t, MAX_RTP_MTU> p1_buf{};
 
         uint64_t cycle_id = 1;
+        uint64_t global_slot = 0;
         uint8_t  seq[TOTAL_CHANNELS];
         VideoAirFrame vframe{};
         vframe.rtap.mcs_index = 4; // MCS 4 (16-QAM 3/4, STBC + SGI)
@@ -352,7 +391,7 @@ public:
             auto band_epoch = std::chrono::steady_clock::now();
             uint64_t band_slot_offset = 0;
 
-            for (uint8_t slot = 0; slot < TOTAL_CHANNELS && !_stop.load(std::memory_order_acquire); ++slot) {
+            for (uint8_t slot = 0; slot < TOTAL_CHANNELS && !_stop.load(std::memory_order_acquire); ++slot, ++global_slot) {
                 const auto &ch = CHANNEL_TABLE[seq[slot]];
                 const bool is_slow_slot =
                     (slot == 0 || slot == 1 || slot == BAND_24G_COUNT || slot == (BAND_24G_COUNT + 1));
@@ -376,31 +415,38 @@ public:
 
                 {
                     std::lock_guard<std::mutex> lk(_tx_q_mu);
-                    while (!_tx_queue.empty() && air_queue.size() < 40) {
+                    while (!_tx_queue.empty() && air_queue.size() < 48) {
                         std::vector<uint8_t> rtp = std::move(_tx_queue.front());
                         _tx_queue.pop_front();
 
-                        const uint16_t plen = static_cast<uint16_t>(rtp.size());
-                        parity_xor_len ^= plen;
+                        const uint16_t plen  = static_cast<uint16_t>(rtp.size());
+                        const uint8_t  coeff = gf256_pow2(cur_block_idx);
+
+                        p0_xor_len ^= plen;
+                        p1_gf_len  ^= gf256_mul16(plen, coeff);
                         if (plen > parity_max_len) parity_max_len = plen;
+
                         for (size_t i = 0; i < plen; ++i) {
-                            parity_buf[i] ^= rtp[i];
+                            p0_buf[i] ^= rtp[i];
+                            p1_buf[i] ^= gf256_mul(rtp[i], coeff);
                         }
 
-                        air_queue.push_back(TxAirItem{cur_block_id, cur_block_idx, plen, std::move(rtp)});
+                        air_queue.push_back(TxAirItem{cur_block_id, cur_block_idx, plen, global_slot, std::move(rtp)});
                         ++cur_block_idx;
 
                         if (cur_block_idx == FEC_K) {
-                            std::vector<uint8_t> p1(parity_buf.begin(), parity_buf.begin() + parity_max_len);
-                            std::vector<uint8_t> p2 = p1;
-                            air_queue.push_back(TxAirItem{cur_block_id, FEC_K, parity_xor_len, std::move(p1)});
-                            air_queue.push_back(TxAirItem{cur_block_id, FEC_K + 1, parity_xor_len, std::move(p2)});
+                            std::vector<uint8_t> v_p0(p0_buf.begin(), p0_buf.begin() + parity_max_len);
+                            std::vector<uint8_t> v_p1(p1_buf.begin(), p1_buf.begin() + parity_max_len);
+                            air_queue.push_back(TxAirItem{cur_block_id, FEC_K, p0_xor_len, global_slot + 1, std::move(v_p0)});
+                            air_queue.push_back(TxAirItem{cur_block_id, FEC_K + 1, p1_gf_len, global_slot + 2, std::move(v_p1)});
 
                             ++cur_block_id;
                             cur_block_idx  = 0;
-                            parity_xor_len = 0;
+                            p0_xor_len     = 0;
+                            p1_gf_len      = 0;
                             parity_max_len = 0;
-                            parity_buf.fill(0);
+                            p0_buf.fill(0);
+                            p1_buf.fill(0);
                         }
                     }
                 }
@@ -411,8 +457,14 @@ public:
                     const auto slot_deadline = band_epoch + slot_duration * (band_slot_offset + 1);
                     while (vid_pkts_sent < 14 && !air_queue.empty() &&
                            std::chrono::steady_clock::now() + std::chrono::milliseconds(3) < slot_deadline) {
-                        TxAirItem item = std::move(air_queue.front());
-                        air_queue.pop_front();
+                        auto it = air_queue.begin();
+                        while (it != air_queue.end() && it->ready_slot > global_slot) {
+                            ++it;
+                        }
+                        if (it == air_queue.end()) break;
+
+                        TxAirItem item = std::move(*it);
+                        air_queue.erase(it);
 
                         const uint16_t alen    = static_cast<uint16_t>(item.data.size());
                         vframe.hdr.block_id    = item.block_id;
@@ -698,7 +750,6 @@ private:
                 seq_num, rssi, snr);
         }
     }
-
     void ProcessFecVideoChunk(const VideoChunkHeader &vhdr, const uint8_t *rtp_ptr,
                               uint8_t rssi, int8_t snr) {
         if (vhdr.block_id == 0 || vhdr.block_idx >= FEC_N || vhdr.air_len > MAX_RTP_MTU) {
@@ -726,6 +777,7 @@ private:
             std::memcpy(blk->data[vhdr.block_idx], rtp_ptr, vhdr.air_len);
         }
 
+        // 1. Émission directe si paquet de données (0..7)
         if (vhdr.block_idx < FEC_K && !blk->emitted[vhdr.block_idx]) {
             blk->emitted[vhdr.block_idx] = true;
             const uint32_t seq_num = (vhdr.block_id - 1) * FEC_K + vhdr.block_idx + 1;
@@ -733,42 +785,133 @@ private:
                                seq_num, false, rssi, snr);
         }
 
-        int missing_idx = -1;
+        int miss[FEC_K];
         int missing_cnt = 0;
         for (uint8_t i = 0; i < FEC_K; ++i) {
             if (!blk->present[i]) {
-                missing_idx = i;
-                ++missing_cnt;
+                miss[missing_cnt++] = i;
             }
         }
 
-        int parity_idx = -1;
-        if (blk->present[FEC_K]) parity_idx = FEC_K;
-        else if (blk->present[FEC_K + 1]) parity_idx = FEC_K + 1;
+        const bool has_p0 = blk->present[FEC_K];
+        const bool has_p1 = blk->present[FEC_K + 1];
 
-        if (missing_cnt == 1 && parity_idx != -1 && !blk->emitted[missing_idx]) {
-            uint16_t rec_len = blk->orig_len[parity_idx];
-            uint16_t max_b   = blk->buf_len[parity_idx];
-            std::array<uint8_t, MAX_RTP_MTU> rec_data{};
-            std::memcpy(rec_data.data(), blk->data[parity_idx], max_b);
+        // 2. Cas A : 1 seul paquet manquant (résolution avec P0 ou P1)
+        if (missing_cnt == 1 && (has_p0 || has_p1)) {
+            const uint8_t m = static_cast<uint8_t>(miss[0]);
+            if (blk->emitted[m]) return;
+
+            if (has_p0) {
+                uint16_t rec_len = blk->orig_len[FEC_K];
+                std::array<uint8_t, MAX_RTP_MTU> rec_data{};
+                std::memcpy(rec_data.data(), blk->data[FEC_K], blk->buf_len[FEC_K]);
+
+                for (uint8_t i = 0; i < FEC_K; ++i) {
+                    if (i == m) continue;
+                    rec_len ^= blk->orig_len[i];
+                    for (uint16_t b = 0; b < blk->buf_len[i]; ++b) {
+                        rec_data[b] ^= blk->data[i][b];
+                    }
+                }
+                if (rec_len > 0 && rec_len <= MAX_RTP_MTU) {
+                    blk->present[m]  = true;
+                    blk->emitted[m]  = true;
+                    blk->orig_len[m] = rec_len;
+                    blk->buf_len[m]  = rec_len;
+                    std::memcpy(blk->data[m], rec_data.data(), rec_len);
+                    EmitRtpToGstreamer(rec_data.data(), rec_len,
+                                       (vhdr.block_id - 1) * FEC_K + m + 1, true, rssi, snr);
+                }
+            } else {
+                const uint8_t inv_c = gf256_inv(gf256_pow2(m));
+                uint16_t s1_len = blk->orig_len[FEC_K + 1];
+                std::array<uint8_t, MAX_RTP_MTU> s1{};
+                std::memcpy(s1.data(), blk->data[FEC_K + 1], blk->buf_len[FEC_K + 1]);
+
+                for (uint8_t i = 0; i < FEC_K; ++i) {
+                    if (i == m) continue;
+                    const uint8_t ci = gf256_pow2(i);
+                    s1_len ^= gf256_mul16(blk->orig_len[i], ci);
+                    for (uint16_t b = 0; b < blk->buf_len[i]; ++b) {
+                        s1[b] ^= gf256_mul(blk->data[i][b], ci);
+                    }
+                }
+                const uint16_t rec_len = gf256_mul16(s1_len, inv_c);
+                if (rec_len > 0 && rec_len <= MAX_RTP_MTU) {
+                    std::array<uint8_t, MAX_RTP_MTU> rec_data{};
+                    for (uint16_t b = 0; b < rec_len; ++b) {
+                        rec_data[b] = gf256_mul(s1[b], inv_c);
+                    }
+                    blk->present[m]  = true;
+                    blk->emitted[m]  = true;
+                    blk->orig_len[m] = rec_len;
+                    blk->buf_len[m]  = rec_len;
+                    std::memcpy(blk->data[m], rec_data.data(), rec_len);
+                    EmitRtpToGstreamer(rec_data.data(), rec_len,
+                                       (vhdr.block_id - 1) * FEC_K + m + 1, true, rssi, snr);
+                }
+            }
+            return;
+        }
+
+        // 3. Cas B : 2 paquets manquants (résolution avec P0 et P1 dans GF(2^8))
+        if (missing_cnt == 2 && has_p0 && has_p1) {
+            const uint8_t m1 = static_cast<uint8_t>(miss[0]);
+            const uint8_t m2 = static_cast<uint8_t>(miss[1]);
+
+            uint16_t s0_len = blk->orig_len[FEC_K];
+            uint16_t s1_len = blk->orig_len[FEC_K + 1];
+            const uint16_t max_b = std::max(blk->buf_len[FEC_K], blk->buf_len[FEC_K + 1]);
+
+            std::array<uint8_t, MAX_RTP_MTU> s0{};
+            std::array<uint8_t, MAX_RTP_MTU> s1{};
+            std::memcpy(s0.data(), blk->data[FEC_K], blk->buf_len[FEC_K]);
+            std::memcpy(s1.data(), blk->data[FEC_K + 1], blk->buf_len[FEC_K + 1]);
 
             for (uint8_t i = 0; i < FEC_K; ++i) {
-                if (i == static_cast<uint8_t>(missing_idx)) continue;
-                rec_len ^= blk->orig_len[i];
+                if (i == m1 || i == m2) continue;
+                const uint8_t ci = gf256_pow2(i);
+                s0_len ^= blk->orig_len[i];
+                s1_len ^= gf256_mul16(blk->orig_len[i], ci);
                 for (uint16_t b = 0; b < blk->buf_len[i]; ++b) {
-                    rec_data[b] ^= blk->data[i][b];
+                    s0[b] ^= blk->data[i][b];
+                    s1[b] ^= gf256_mul(blk->data[i][b], ci);
                 }
             }
 
-            if (rec_len > 0 && rec_len <= MAX_RTP_MTU) {
-                blk->present[missing_idx]  = true;
-                blk->emitted[missing_idx]  = true;
-                blk->orig_len[missing_idx] = rec_len;
-                blk->buf_len[missing_idx]  = rec_len;
-                std::memcpy(blk->data[missing_idx], rec_data.data(), rec_len);
+            const uint8_t c1 = gf256_pow2(m1);
+            const uint8_t c2 = gf256_pow2(m2);
+            const uint8_t inv_dc = gf256_inv(c1 ^ c2);
 
-                const uint32_t seq_num = (vhdr.block_id - 1) * FEC_K + static_cast<uint32_t>(missing_idx) + 1;
-                EmitRtpToGstreamer(rec_data.data(), rec_len, seq_num, true, rssi, snr);
+            const uint16_t len2 = gf256_mul16(gf256_mul16(s0_len, c1) ^ s1_len, inv_dc);
+            const uint16_t len1 = s0_len ^ len2;
+
+            if (len1 > 0 && len1 <= MAX_RTP_MTU && len2 > 0 && len2 <= MAX_RTP_MTU) {
+                std::array<uint8_t, MAX_RTP_MTU> d1{};
+                std::array<uint8_t, MAX_RTP_MTU> d2{};
+                for (uint16_t b = 0; b < max_b; ++b) {
+                    d2[b] = gf256_mul(gf256_mul(s0[b], c1) ^ s1[b], inv_dc);
+                    d1[b] = s0[b] ^ d2[b];
+                }
+
+                if (!blk->emitted[m1]) {
+                    blk->present[m1]  = true;
+                    blk->emitted[m1]  = true;
+                    blk->orig_len[m1] = len1;
+                    blk->buf_len[m1]  = len1;
+                    std::memcpy(blk->data[m1], d1.data(), len1);
+                    EmitRtpToGstreamer(d1.data(), len1,
+                                       (vhdr.block_id - 1) * FEC_K + m1 + 1, true, rssi, snr);
+                }
+                if (!blk->emitted[m2]) {
+                    blk->present[m2]  = true;
+                    blk->emitted[m2]  = true;
+                    blk->orig_len[m2] = len2;
+                    blk->buf_len[m2]  = len2;
+                    std::memcpy(blk->data[m2], d2.data(), len2);
+                    EmitRtpToGstreamer(d2.data(), len2,
+                                       (vhdr.block_id - 1) * FEC_K + m2 + 1, true, rssi, snr);
+                }
             }
         }
     }
@@ -1004,7 +1147,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    std::printf("[INFO] Mode %s actif (0b05:17d2, UDP %u, FEC 8+2) -> traces JSON dans '%s'\n",
+    std::printf("[INFO] Mode %s actif (0b05:17d2, UDP %u, FEC GF256 8+2) -> traces JSON dans '%s'\n",
                 is_tx ? "TX" : "RX", udp_port, json_path);
 
     if (is_tx) {
