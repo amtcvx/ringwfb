@@ -1,5 +1,5 @@
 /*
-g++ -std=c++20 -O2 fhss_jaguar1.cpp -I../devourer/src ../devourer/build/libdevourer.a $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_jaguar1
+g++ -std=c++20 -O3 fhss_jaguar1.cpp -I../devourer/src ../devourer/build/libdevourer.a $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_jaguar1
 
 sans ordre de démarrage
 
@@ -33,7 +33,7 @@ constexpr uint32_t kHeartbeatMagic   = 0x48424648; // "HBFH"
 constexpr uint8_t  kBurstCount       = 5;
 constexpr uint16_t kBurstPeriodUs    = 2000;       // 5 salves espacées de 2 ms
 constexpr int      kSlotDwellMs      = 10;         // 10 ms par canal
-constexpr int      kInterBandGuardMs = 550;        // Couvre le pic IQK mesuré (507 ms)
+constexpr int      kInterBandGuardMs = 620;        // Couvre le pic IQK max mesuré (596 ms)
 
 constexpr uint64_t kSipKey0 = 0x0123456789ABCDEFULL;
 constexpr uint64_t kSipKey1 = 0xFEDCBA9876543210ULL;
@@ -143,7 +143,6 @@ void run_tx_mode(IRadio* radio, libusb_context* ctx, std::atomic<bool>& running)
     radio->InitWrite(init_ch);
     radio->SetCcaMode(true);
 
-    // Pompe d'événements libusb indispensable pour libérer les URB bulk-OUT asynchrones
     std::thread usb_pump([ctx, &running]() {
         while (running.load()) {
             struct timeval tv{0, 50000};
@@ -151,13 +150,11 @@ void run_tx_mode(IRadio* radio, libusb_context* ctx, std::atomic<bool>& running)
         }
     });
 
-    // Activation STBC + SGI via le builder officiel devourer (13 octets HT-MCS)
     const devourer::TxMode tx_mode = devourer::parse_tx_mode_str("MCS3/20/SGI/STBC");
     radio->SetTxMode(tx_mode);
     std::vector<uint8_t> pkt = devourer::build_stream_radiotap(tx_mode);
     const size_t rtap_len = pkt.size();
 
-    // En-tête 802.11 Management Probe-Request (0x40 0x00) identique à txdemo.cpp
     uint8_t hdr[24] = {
         0x40, 0x00, 0x00, 0x00,
         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // DA: Broadcast
@@ -177,8 +174,8 @@ void run_tx_mode(IRadio* radio, libusb_context* ctx, std::atomic<bool>& running)
     const auto slot_dwell_time  = std::chrono::milliseconds(kSlotDwellMs);
     const auto inter_band_guard = std::chrono::milliseconds(kInterBandGuardMs);
 
-    std::cerr << "[TX] Démarrage FHSS 38 canaux (MCS3/20/SGI/STBC, rtap_len="
-              << rtap_len << "B, rafale " << static_cast<int>(kBurstCount)
+    std::cerr << "[TX] Démarrage FHSS 38 canaux (MCS3/20/SGI/STBC, guard="
+              << kInterBandGuardMs << "ms, rafale " << static_cast<int>(kBurstCount)
               << "x" << kBurstPeriodUs << "us)\n";
 
     while (running.load()) {
@@ -197,6 +194,7 @@ void run_tx_mode(IRadio* radio, libusb_context* ctx, std::atomic<bool>& running)
                 std::this_thread::sleep_until(t_step_start + inter_band_guard);
             }
 
+            // Début effectif du slot de 10 ms APRÈS la fin de l'accord RF / garde
             auto t_slot_start = std::chrono::steady_clock::now();
 
             for (uint8_t b = 0; b < kBurstCount; ++b) {
@@ -510,7 +508,7 @@ void run_rx_mode(IRadio* radio, std::atomic<bool>& running) {
                 auto last_rx_tp = std::chrono::steady_clock::time_point(
                     std::chrono::nanoseconds(snap_rx_ns));
 
-                if (std::chrono::steady_clock::now() - last_rx_tp > std::chrono::milliseconds(3000)) {
+                if (std::chrono::steady_clock::now() - last_rx_tp > std::chrono::milliseconds(3200)) {
                     std::cerr << "[RX-LOST] Perte de signal -> retour chasse active\n";
                     sync.state.store(RxState::ACQUIRING, std::memory_order_release);
                     break;
@@ -530,14 +528,22 @@ void run_rx_mode(IRadio* radio, std::atomic<bool>& running) {
                 int     next_band    = (next_ch <= 14) ? 0 : 1;
                 bool    band_changed = (next_band != current_band);
 
+                // Attendre la fin du slot courant (avec 300 µs d'avance pour arriver avant TX)
                 std::this_thread::sleep_until(
                     anchor_t0 + slot_dwell_time - std::chrono::microseconds(300));
                 anchor_t0 += slot_dwell_time;
 
+                // Mesure exacte du temps d'accord RF (0-1 ms en croisière, ~43 ms au 1er saut post-bande)
+                auto t_tune0 = std::chrono::steady_clock::now();
                 tune_channel_band_aware(radio, next_ch, current_band);
+                auto tune_dur = std::chrono::steady_clock::now() - t_tune0;
 
                 if (band_changed) {
-                    anchor_t0 += inter_band_guard;
+                    // TX attend inter_band_guard depuis le début de son changement de bande
+                    anchor_t0 += (tune_dur < inter_band_guard) ? inter_band_guard : tune_dur;
+                } else {
+                    // Compense les ~43 ms de remplissage cache RF sur le 1er FastRetune post-bande
+                    anchor_t0 += tune_dur;
                 }
             }
             slot = 0;
