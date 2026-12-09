@@ -289,7 +289,7 @@ public:
                 const int64_t  phase_trim  = _tsfl_phase_err_us.load(std::memory_order_acquire);
                 const int64_t  now_us      = static_cast<int64_t>(_log.NowUs());
 
-                // Tolérance de 45 slots (900 ms) pour couvrir la traversée complète + la bascule inter-bandes
+                // Décroche si aucun Heartbeat n'est reçu pendant 45 slots (900 ms)
                 const int64_t since_last_hb_us = (now_us > last_hb_us) ? (now_us - last_hb_us) : 0;
                 if (since_last_hb_us > 45 * slot_us) {
                     _locked.store(false, std::memory_order_release);
@@ -302,7 +302,6 @@ public:
                     continue;
                 }
 
-                // En embuscade sur le slot d'entrée de bande (slot 2 ou 15) : attend le Heartbeat du TX
                 if (_waiting_band_entry.load(std::memory_order_acquire)) {
                     std::this_thread::sleep_for(std::chrono::microseconds(500));
                     continue;
@@ -321,15 +320,13 @@ public:
                 const uint64_t c_id = (target_abs_slot / TOTAL_CHANNELS) + 1;
                 const uint8_t  slot = static_cast<uint8_t>(target_abs_slot % TOTAL_CHANNELS);
 
-                // Transition de bande (slot 0 ou 13) : bascule physiquement et se place sur le slot 2 ou 15
+                // Transition de bande (slot 0 ou 13) : un seul FastRetune direct vers le slot 2 ou 15
                 if (slot == 0 || slot == BAND_24G_COUNT) {
                     _engine.BuildCycleSequence(c_id, seq);
                     const uint8_t entry_slot = static_cast<uint8_t>(slot + 2);
-                    const auto &ch_first = CHANNEL_TABLE[seq[slot]];
                     const auto &ch_entry = CHANNEL_TABLE[seq[entry_slot]];
 
                     auto t0 = std::chrono::steady_clock::now();
-                    _radio.FastRetune(ch_first.ieee_chan, true);
                     _radio.FastRetune(ch_entry.ieee_chan, true);
                     auto retune_us = std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - t0).count();
@@ -337,7 +334,6 @@ public:
                     const uint64_t entry_abs_slot = (c_id - 1) * TOTAL_CHANNELS + entry_slot;
                     last_tuned_abs = entry_abs_slot;
 
-                    // Réarme le compteur de garde pour laisser le TX finir sa propre bascule (~250 ms)
                     _last_real_hb_us.store(static_cast<int64_t>(_log.NowUs()), std::memory_order_release);
                     _waiting_band_entry.store(true, std::memory_order_release);
 
