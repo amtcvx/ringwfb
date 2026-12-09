@@ -17,6 +17,14 @@ IRadio.h
 RxPacket.h
 
 
+Coté TX (./fhss_jaguar1 tx) : Un thread léger écoute en boucle non bloquante sur le port UDP 5000 (où gst-launch-1.0 ... udpsink envoie ses paquets RTP H.265). 
+Dès que le Heartbeat de synchronisation est émis sur le slot courant (hors slots de transition lente 0, 1, 13, 14), 
+le TX vide la file d'attente UDP et injecte les paquets RTP en MCS 4 (16-QAM 3/4, 20 MHz, STBC + SGI, ~21,7 Mbps PHY) 
+afin d'absorber largement les 3 Mbps vidéo et le temps mort des bascules inter-bandes (~240 ms).
+
+
+protéger le flux vidéo H.265 contre les paquets perdus durant les transitions de bande (~240 ms toutes les 760 ms),
+
 gst-launch-1.0 \
   videotestsrc is-live=true ! \
   video/x-raw,format=I420,width=1280,height=720,framerate=30/1 ! \
@@ -27,7 +35,7 @@ gst-launch-1.0 \
 
 gst-launch-1.0 \
   udpsrc port=5000 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
-  rtpjitterbuffer latency=20 drop-on-latency=true ! \
+#  rtpjitterbuffer latency=20 drop-on-latency=true ! \
   rtph265depay ! \
   h265parse ! \
   avdec_h265 ! \
