@@ -42,7 +42,8 @@ struct __attribute__((packed)) RadiotapTxHeader {
     uint8_t  it_version = 0;
     uint8_t  it_pad     = 0;
     uint16_t it_len     = sizeof(RadiotapTxHeader);
-    uint32_t it_present = (1u << 19);               // IEEE80211_RADIOTAP_MCS
+    uint32_t it_present = (1u << 15) | (1u << 19);  // TX_FLAGS | MCS
+    uint16_t tx_flags   = 0x0008;                   // IEEE80211_RADIOTAP_F_TX_NOACK
     uint8_t  mcs_known  = 0x01 | 0x02 | 0x04 | 0x20; // BW | MCS | GI | STBC
     uint8_t  mcs_flags  = 0x04 | (1u << 5);          // SGI (0x04) + STBC 1-stream (0x20)
     uint8_t  mcs_index  = 3;                         // HT MCS3 (20 MHz, 16-QAM 1/2)
@@ -166,6 +167,7 @@ void run_tx_mode(IRadio* radio, std::atomic<bool>& running) {
     auto* hb = reinterpret_cast<HeartbeatPayload*>(dot11 + 24);
     uint32_t cycle_id  = 0;
     uint16_t dot11_seq = 0;
+    uint64_t total_injected = 0;
 
     const auto slot_dwell_time  = std::chrono::milliseconds(kSlotDwellMs);
     const auto inter_band_guard = std::chrono::milliseconds(kInterBandGuardMs);
@@ -219,6 +221,7 @@ void run_tx_mode(IRadio* radio, std::atomic<bool>& running) {
                 hb->tsf_us          = hw_tsf;
 
                 radio->send_packet(pkt.data(), pkt.size());
+                ++total_injected;
             }
 
             auto step_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -232,12 +235,18 @@ void run_tx_mode(IRadio* radio, std::atomic<bool>& running) {
 
             std::this_thread::sleep_until(t_slot_start + slot_dwell_time);
         }
+
+        std::cerr << "[TX-STATS] cycle=" << cycle_id
+                  << " injected=" << total_injected << "\n";
         ++cycle_id;
     }
 }
 namespace {
 
 enum class RxState { ACQUIRING, LOCKED };
+
+std::atomic<uint64_t> g_raw_rx_pkts{0};
+std::atomic<uint64_t> g_crc_err_pkts{0};
 
 struct ChannelMetrics {
     std::atomic<uint32_t> rx_pkts{0};
@@ -269,7 +278,11 @@ struct SyncContext {
 
 void handle_rx_packet(const Packet& pkt, SyncContext& sync) {
     if (pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX) return;
-    if (pkt.RxAtrib.crc_err) return;
+    if (pkt.RxAtrib.crc_err) {
+        g_crc_err_pkts.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    g_raw_rx_pkts.fetch_add(1, std::memory_order_relaxed);
 
     const size_t fcs_len = pkt.RxAtrib.fcs_present ? 4 : 0;
     if (pkt.Data.size() < 24 + sizeof(HeartbeatPayload) + fcs_len) return;
@@ -369,8 +382,8 @@ void run_active_hunt(IRadio* radio, int& current_band, SyncContext& sync, std::a
         std::chrono::steady_clock::now().time_since_epoch().count()));
     std::uniform_int_distribution<int> jitter_us(0, 800);
 
-    const auto band_hunt_budget = std::chrono::milliseconds(1300);
-    const auto hunt_step_time   = std::chrono::microseconds(4500);
+    const auto band_hunt_budget = std::chrono::milliseconds(2500);
+    const auto hunt_step_time   = std::chrono::microseconds(6000);
 
     while (running.load() && sync.state.load(std::memory_order_acquire) == RxState::ACQUIRING) {
         const auto& active_list = (current_band == 0) ? ch_2g4 : ch_5g;
@@ -386,7 +399,9 @@ void run_active_hunt(IRadio* radio, int& current_band, SyncContext& sync, std::a
                 int next_band = (current_band == 0) ? 1 : 0;
                 uint8_t entry_ch = (next_band == 0) ? ch_2g4[0] : ch_5g[0];
                 std::cerr << "[RX-HUNT] Bascule bande -> "
-                          << (next_band == 0 ? "2.4 GHz" : "5 GHz") << "\n";
+                          << (next_band == 0 ? "2.4 GHz" : "5 GHz")
+                          << " (raw_rx=" << g_raw_rx_pkts.load()
+                          << " crc_err=" << g_crc_err_pkts.load() << ")\n";
                 tune_channel_band_aware(radio, entry_ch, current_band);
                 break;
             }
@@ -492,7 +507,7 @@ void run_rx_mode(IRadio* radio, std::atomic<bool>& running) {
                 auto last_rx_tp = std::chrono::steady_clock::time_point(
                     std::chrono::nanoseconds(snap_rx_ns));
 
-                if (std::chrono::steady_clock::now() - last_rx_tp > std::chrono::milliseconds(2600)) {
+                if (std::chrono::steady_clock::now() - last_rx_tp > std::chrono::milliseconds(3000)) {
                     std::cerr << "[RX-LOST] Perte de signal -> retour chasse active\n";
                     sync.state.store(RxState::ACQUIRING, std::memory_order_release);
                     break;
