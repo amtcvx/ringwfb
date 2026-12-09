@@ -160,14 +160,12 @@ public:
         for (uint8_t i = 0; i < BAND_24G_COUNT; ++i) idx_24g[i] = i;
         for (uint8_t i = 0; i < BAND_5G_COUNT; ++i)  idx_5g[i]  = static_cast<uint8_t>(BAND_24G_COUNT + i);
 
-        // Mélange strict des 13 premiers slots (Bande 0 : 2,4 GHz)
         for (int i = static_cast<int>(BAND_24G_COUNT) - 1; i > 0; --i) {
             uint64_t rnd = siphash24(_k0, _k1, cycle_id, 0, static_cast<uint64_t>(i));
             int j = static_cast<int>(rnd % static_cast<uint64_t>(i + 1));
             std::swap(idx_24g[i], idx_24g[j]);
         }
 
-        // Mélange strict des 25 slots suivants (Bande 1 : 5 GHz)
         for (int i = static_cast<int>(BAND_5G_COUNT) - 1; i > 0; --i) {
             uint64_t rnd = siphash24(_k0, _k1, cycle_id, 1, static_cast<uint64_t>(i));
             int j = static_cast<int>(rnd % static_cast<uint64_t>(i + 1));
@@ -283,7 +281,6 @@ public:
         }
         return true;
     }
-
     void RunTx(std::chrono::microseconds slot_duration, uint16_t udp_in_port) {
         if (!InitUdpBridge(true, udp_in_port)) return;
 
@@ -298,9 +295,11 @@ public:
 
                 ssize_t n = ::recv(_udp_sock, buf.data(), buf.size(), 0);
                 if (n > 0) {
+                    _udp_in_pkts.fetch_add(1, std::memory_order_relaxed);
                     std::lock_guard<std::mutex> lk(_tx_q_mu);
                     if (_tx_queue.size() >= 120) {
                         _tx_queue.pop_front();
+                        _udp_drop_pkts.fetch_add(1, std::memory_order_relaxed);
                     }
                     _tx_queue.emplace_back(buf.begin(), buf.begin() + n);
                 }
@@ -312,6 +311,10 @@ public:
         uint8_t  seq[TOTAL_CHANNELS];
         VideoAirFrame vframe{};
         vframe.rtap.mcs_index = 4; // MCS 4 (16-QAM 3/4, STBC + SGI)
+
+        uint64_t rate_win_start_us = _log.NowUs();
+        uint64_t rate_win_bytes = 0;
+        double   last_tx_rate_kbps = 0.0;
 
         while (!_stop.load(std::memory_order_acquire)) {
             _engine.BuildCycleSequence(cycle_id, seq);
@@ -366,17 +369,34 @@ public:
                     }
                 }
 
+                const uint64_t now_us = _log.NowUs();
+                rate_win_bytes += vid_bytes_sent;
+                const uint64_t dt_us = now_us - rate_win_start_us;
+                if (dt_us >= 500000) {
+                    last_tx_rate_kbps = (static_cast<double>(rate_win_bytes) * 8000.0) / static_cast<double>(dt_us);
+                    rate_win_bytes = 0;
+                    rate_win_start_us = now_us;
+                }
+
+                const uint64_t in_pkts   = _udp_in_pkts.load(std::memory_order_relaxed);
+                const uint64_t drop_pkts = _udp_drop_pkts.load(std::memory_order_relaxed);
+                const double udp_drop_pct = (in_pkts > 0)
+                    ? (100.0 * static_cast<double>(drop_pkts) / static_cast<double>(in_pkts))
+                    : 0.0;
+
                 _log.WriteEvent(
                     "{\"ts_us\":%llu,\"role\":\"tx\",\"event\":\"hop_tx\",\"cycle\":%llu,"
                     "\"band\":\"%s\",\"slot\":%u,\"ch\":%u,\"freq_mhz\":%u,"
-                    "\"retune_us\":%lld,\"hb_sent\":%s,\"vid_pkts\":%u,\"vid_bytes\":%u}\n",
-                    static_cast<unsigned long long>(_log.NowUs()),
+                    "\"retune_us\":%lld,\"hb_sent\":%s,\"vid_pkts\":%u,\"vid_bytes\":%u,"
+                    "\"tx_rate_kbps\":%.1f,\"udp_drop_pct\":%.2f}\n",
+                    static_cast<unsigned long long>(now_us),
                     static_cast<unsigned long long>(cycle_id),
                     (ch.band_id == 0) ? "2.4G" : "5.0G",
                     slot, ch.ieee_chan, ch.freq_mhz,
                     static_cast<long long>(retune_us),
                     ok ? "true" : "false",
-                    vid_pkts_sent, vid_bytes_sent);
+                    vid_pkts_sent, vid_bytes_sent,
+                    last_tx_rate_kbps, udp_drop_pct);
 
                 ++band_slot_offset;
                 std::this_thread::sleep_until(band_epoch + slot_duration * band_slot_offset);
@@ -583,14 +603,40 @@ private:
                              reinterpret_cast<const sockaddr *>(&_rx_dst_addr),
                              sizeof(_rx_dst_addr));
                 }
+
+                const uint64_t now_us = _log.NowUs();
                 const uint64_t total_v = _rx_vid_pkts.fetch_add(1, std::memory_order_relaxed) + 1;
-                if ((total_v % 50) == 0) {
+                _rx_win_bytes.fetch_add(vhdr.payload_len, std::memory_order_relaxed);
+
+                uint32_t prev_seq = _last_vid_seq.exchange(vhdr.video_seq, std::memory_order_relaxed);
+                if (prev_seq != 0 && vhdr.video_seq > prev_seq + 1) {
+                    _rx_lost_pkts.fetch_add(vhdr.video_seq - prev_seq - 1, std::memory_order_relaxed);
+                }
+
+                uint64_t win_start = _rx_win_start_us.load(std::memory_order_relaxed);
+                if (win_start == 0) {
+                    _rx_win_start_us.store(now_us, std::memory_order_relaxed);
+                } else if (now_us - win_start >= 500000) {
+                    const uint64_t bytes = _rx_win_bytes.exchange(0, std::memory_order_relaxed);
+                    _rx_win_start_us.store(now_us, std::memory_order_relaxed);
+                    const double rx_rate_kbps =
+                        (static_cast<double>(bytes) * 8000.0) / static_cast<double>(now_us - win_start);
+
+                    const uint64_t lost = _rx_lost_pkts.load(std::memory_order_relaxed);
+                    const uint64_t expected = total_v + lost;
+                    const double loss_pct = (expected > 0)
+                        ? (100.0 * static_cast<double>(lost) / static_cast<double>(expected))
+                        : 0.0;
+
                     _log.WriteEvent(
                         "{\"ts_us\":%llu,\"role\":\"rx\",\"event\":\"vid_rx\",\"total_pkts\":%llu,"
-                        "\"last_seq\":%u,\"bytes\":%u,\"rssi_a\":%u,\"snr_a\":%d}\n",
-                        static_cast<unsigned long long>(_log.NowUs()),
+                        "\"lost_pkts\":%llu,\"loss_pct\":%.2f,\"rx_rate_kbps\":%.1f,"
+                        "\"last_seq\":%u,\"rssi_a\":%u,\"snr_a\":%d}\n",
+                        static_cast<unsigned long long>(now_us),
                         static_cast<unsigned long long>(total_v),
-                        vhdr.video_seq, vhdr.payload_len,
+                        static_cast<unsigned long long>(lost),
+                        loss_pct, rx_rate_kbps,
+                        vhdr.video_seq,
                         pkt.RxAtrib.rssi[0], pkt.RxAtrib.snr[0]);
                 }
             }
@@ -673,7 +719,13 @@ private:
     sockaddr_in _rx_dst_addr{};
     std::mutex _tx_q_mu;
     std::deque<std::vector<uint8_t>> _tx_queue;
+    std::atomic<uint64_t> _udp_in_pkts{0};
+    std::atomic<uint64_t> _udp_drop_pkts{0};
     std::atomic<uint64_t> _rx_vid_pkts{0};
+    std::atomic<uint64_t> _rx_lost_pkts{0};
+    std::atomic<uint64_t> _rx_win_bytes{0};
+    std::atomic<uint64_t> _rx_win_start_us{0};
+    std::atomic<uint32_t> _last_vid_seq{0};
     std::atomic<bool>     _stop{false};
     std::atomic<bool>     _locked{false};
     std::atomic<bool>     _waiting_band_entry{false};
@@ -686,7 +738,6 @@ private:
     std::atomic<int64_t>  _anchor_time_us{0};
     std::atomic<int64_t>  _last_real_hb_us{0};
 };
-
 static Jaguar1FhssFpvTransceiver *g_xcvr = nullptr;
 
 static void on_signal(int) {
@@ -791,11 +842,13 @@ int main(int argc, char **argv) {
     if (is_tx) {
         xcvr.RunTx(std::chrono::milliseconds(20), udp_port);
     } else {
-xcvr.RunRx(std::chrono::milliseconds(20), udp_port);
+        xcvr.RunRx(std::chrono::milliseconds(20), udp_port);
+    }
+
+    g_devourer_should_stop = true;
+    if (usb_thread.joinable()) usb_thread.join();
+    radio->Stop();
+    session.close();
+    return 0;
 }
-g_devourer_should_stop = true;
-if (usb_thread.joinable()) usb_thread.join();
-radio->Stop();
-session.close();
-return 0;
-}
+
