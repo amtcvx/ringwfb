@@ -24,6 +24,7 @@ sans ordre de démarrage
 
 #include "DeviceConfig.h"
 #include "IRadio.h"
+#include "RadiotapBuilder.h"
 #include "RxPacket.h"
 #include "WiFiDriver.h"
 #include "logger.h"
@@ -32,22 +33,11 @@ constexpr uint32_t kHeartbeatMagic   = 0x48424648; // "HBFH"
 constexpr uint8_t  kBurstCount       = 5;
 constexpr uint16_t kBurstPeriodUs    = 2000;       // 5 salves espacées de 2 ms
 constexpr int      kSlotDwellMs      = 10;         // 10 ms par canal
-constexpr int      kInterBandGuardMs = 550;        // Couvre le pic mesuré de 507 ms (IQK)
+constexpr int      kInterBandGuardMs = 550;        // Couvre le pic IQK mesuré (507 ms)
 
 constexpr uint64_t kSipKey0 = 0x0123456789ABCDEFULL;
 constexpr uint64_t kSipKey1 = 0xFEDCBA9876543210ULL;
 constexpr uint8_t  kMagicMac[6] = {0x57, 0x42, 0x75, 0x05, 0xd6, 0x00};
-
-struct __attribute__((packed)) RadiotapTxHeader {
-    uint8_t  it_version = 0;
-    uint8_t  it_pad     = 0;
-    uint16_t it_len     = sizeof(RadiotapTxHeader);
-    uint32_t it_present = (1u << 15) | (1u << 19);  // TX_FLAGS | MCS
-    uint16_t tx_flags   = 0x0008;                   // IEEE80211_RADIOTAP_F_TX_NOACK
-    uint8_t  mcs_known  = 0x01 | 0x02 | 0x04 | 0x20; // BW | MCS | GI | STBC
-    uint8_t  mcs_flags  = 0x04 | (1u << 5);          // SGI (0x04) + STBC 1-stream (0x20)
-    uint8_t  mcs_index  = 3;                         // HT MCS3 (20 MHz, 16-QAM 1/2)
-};
 
 struct __attribute__((packed)) HeartbeatPayload {
     uint32_t magic           = kHeartbeatMagic;
@@ -142,7 +132,7 @@ inline void tune_channel_band_aware(IRadio* radio, uint8_t target_ch, int& curre
 
     radio->FastRetune(target_ch, /*cache_rf=*/true);
 }
-void run_tx_mode(IRadio* radio, std::atomic<bool>& running) {
+void run_tx_mode(IRadio* radio, libusb_context* ctx, std::atomic<bool>& running) {
     BandHopPermuter permuter(kSipKey0, kSipKey1);
 
     int current_band = 0;
@@ -151,29 +141,45 @@ void run_tx_mode(IRadio* radio, std::atomic<bool>& running) {
     init_ch.ChannelOffset = 0;
     init_ch.ChannelWidth  = CHANNEL_WIDTH_20;
     radio->InitWrite(init_ch);
-    radio->SetCcaMode(true); // Désactive le CSMA/CA pour des salves sans latence
+    radio->SetCcaMode(true);
 
-    std::vector<uint8_t> pkt(sizeof(RadiotapTxHeader) + 24 + sizeof(HeartbeatPayload), 0);
-    auto* rt = reinterpret_cast<RadiotapTxHeader*>(pkt.data());
-    rt->mcs_index = 3; // HT MCS3 + STBC + SGI (0x24)
+    // Pompe d'événements libusb indispensable pour libérer les URB bulk-OUT asynchrones
+    std::thread usb_pump([ctx, &running]() {
+        while (running.load()) {
+            struct timeval tv{0, 50000};
+            libusb_handle_events_timeout_completed(ctx, &tv, nullptr);
+        }
+    });
 
-    uint8_t* dot11 = pkt.data() + sizeof(RadiotapTxHeader);
-    dot11[0] = 0x08; // Frame Control: Data
-    dot11[1] = 0x00;
-    std::memset(dot11 + 4, 0xff, 6);        // DA: Broadcast
-    std::memcpy(dot11 + 10, kMagicMac, 6);  // SA
-    std::memcpy(dot11 + 16, kMagicMac, 6);  // BSSID
+    // Activation STBC + SGI via le builder officiel devourer (13 octets HT-MCS)
+    const devourer::TxMode tx_mode = devourer::parse_tx_mode_str("MCS3/20/SGI/STBC");
+    radio->SetTxMode(tx_mode);
+    std::vector<uint8_t> pkt = devourer::build_stream_radiotap(tx_mode);
+    const size_t rtap_len = pkt.size();
 
+    // En-tête 802.11 Management Probe-Request (0x40 0x00) identique à txdemo.cpp
+    uint8_t hdr[24] = {
+        0x40, 0x00, 0x00, 0x00,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // DA: Broadcast
+        0x57, 0x42, 0x75, 0x05, 0xd6, 0x00, // SA
+        0x57, 0x42, 0x75, 0x05, 0xd6, 0x00, // BSSID
+        0x00, 0x00                          // Sequence Control
+    };
+    pkt.insert(pkt.end(), hdr, hdr + sizeof(hdr));
+    pkt.resize(rtap_len + 24 + sizeof(HeartbeatPayload), 0);
+
+    uint8_t* dot11 = pkt.data() + rtap_len;
     auto* hb = reinterpret_cast<HeartbeatPayload*>(dot11 + 24);
+
     uint32_t cycle_id  = 0;
     uint16_t dot11_seq = 0;
-    uint64_t total_injected = 0;
 
     const auto slot_dwell_time  = std::chrono::milliseconds(kSlotDwellMs);
     const auto inter_band_guard = std::chrono::milliseconds(kInterBandGuardMs);
 
-    std::cerr << "[TX] Démarrage FHSS 38 canaux (STBC+SGI, rafale "
-              << static_cast<int>(kBurstCount) << "x" << kBurstPeriodUs << "us)\n";
+    std::cerr << "[TX] Démarrage FHSS 38 canaux (MCS3/20/SGI/STBC, rtap_len="
+              << rtap_len << "B, rafale " << static_cast<int>(kBurstCount)
+              << "x" << kBurstPeriodUs << "us)\n";
 
     while (running.load()) {
         std::vector<uint8_t> hop_plan = permuter.build_cycle_plan(cycle_id);
@@ -200,11 +206,7 @@ void run_tx_mode(IRadio* radio, std::atomic<bool>& running) {
                 }
 
                 uint64_t hw_tsf = 0;
-                try {
-                    hw_tsf = radio->ReadTsf();
-                } catch (...) {
-                    hw_tsf = 0;
-                }
+                try { hw_tsf = radio->ReadTsf(); } catch (...) {}
 
                 uint16_t seq_ctrl = static_cast<uint16_t>((dot11_seq++ & 0x0FFF) << 4);
                 dot11[22] = static_cast<uint8_t>(seq_ctrl & 0xFF);
@@ -217,11 +219,10 @@ void run_tx_mode(IRadio* radio, std::atomic<bool>& running) {
                 hb->burst_period_us = kBurstPeriodUs;
                 hb->band            = static_cast<uint8_t>(current_band);
                 hb->channel         = ch;
-                hb->stbc_sgi        = rt->mcs_flags;
+                hb->stbc_sgi        = 0x24;
                 hb->tsf_us          = hw_tsf;
 
                 radio->send_packet(pkt.data(), pkt.size());
-                ++total_injected;
             }
 
             auto step_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -236,10 +237,14 @@ void run_tx_mode(IRadio* radio, std::atomic<bool>& running) {
             std::this_thread::sleep_until(t_slot_start + slot_dwell_time);
         }
 
+        auto ts = radio->GetTxStats();
         std::cerr << "[TX-STATS] cycle=" << cycle_id
-                  << " injected=" << total_injected << "\n";
+                  << " submitted=" << ts.submitted
+                  << " failed=" << ts.failed << "\n";
         ++cycle_id;
     }
+
+    if (usb_pump.joinable()) usb_pump.join();
 }
 namespace {
 
@@ -282,30 +287,14 @@ void handle_rx_packet(const Packet& pkt, SyncContext& sync) {
         g_crc_err_pkts.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    uint64_t n = g_raw_rx_pkts.fetch_add(1, std::memory_order_relaxed);
-
-    // Affiche la structure du 1er et du 50e paquet reçu pour diagnostic immédiat
-    if ((n == 0 || n == 50) && pkt.Data.size() >= 24) {
-        std::cerr << "[RX-PROBE] pkt#" << n << " len=" << pkt.Data.size()
-                  << " fc=0x" << std::hex << (int)pkt.Data[0] << (int)pkt.Data[1]
-                  << " sa=" << (int)pkt.Data[10] << ":" << (int)pkt.Data[11] << ":" << (int)pkt.Data[12]
-                  << std::dec << " rssi=" << (int)pkt.RxAtrib.rssi[0] << "/" << (int)pkt.RxAtrib.rssi[1] << "\n";
-    }
+    g_raw_rx_pkts.fetch_add(1, std::memory_order_relaxed);
 
     if (pkt.Data.size() < 24 + sizeof(HeartbeatPayload)) return;
+    const uint8_t* dot11 = pkt.Data.data();
+    if (std::memcmp(dot11 + 10, kMagicMac, 6) != 0) return;
 
-    // Recherche du magic "HBFH" (0x48424648) aux offsets 24 (Data 802.11) ou 26 (QoS Data)
-    const HeartbeatPayload* hb = nullptr;
-    for (size_t offset : {24, 26}) {
-        if (pkt.Data.size() >= offset + sizeof(HeartbeatPayload)) {
-            const auto* candidate = reinterpret_cast<const HeartbeatPayload*>(pkt.Data.data() + offset);
-            if (candidate->magic == kHeartbeatMagic) {
-                hb = candidate;
-                break;
-            }
-        }
-    }
-    if (!hb) return;
+    const auto* hb = reinterpret_cast<const HeartbeatPayload*>(dot11 + 24);
+    if (hb->magic != kHeartbeatMagic) return;
 
     auto now = std::chrono::steady_clock::now();
     int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -624,7 +613,7 @@ int main(int argc, char** argv) {
     auto radio = driver.CreateRadio(handle, ctx, nullptr, cfg);
 
     if (mode == "tx") {
-        radio->SetTxPowerOffsetQdb(-40); // -10 dB pour éviter la saturation LNA sur banc
+        radio->SetTxPowerOffsetQdb(-40);
     }
 
     auto caps = radio->GetAdapterCaps();
@@ -635,7 +624,7 @@ int main(int argc, char** argv) {
               << " NSS=" << static_cast<int>(caps.tx.n_ss) << "\n";
 
     if (mode == "tx") {
-        run_tx_mode(radio.get(), g_running);
+        run_tx_mode(radio.get(), ctx, g_running);
     } else if (mode == "rx") {
         run_rx_mode(radio.get(), g_running);
     } else {
