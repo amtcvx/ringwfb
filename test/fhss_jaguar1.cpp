@@ -282,16 +282,30 @@ void handle_rx_packet(const Packet& pkt, SyncContext& sync) {
         g_crc_err_pkts.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    g_raw_rx_pkts.fetch_add(1, std::memory_order_relaxed);
+    uint64_t n = g_raw_rx_pkts.fetch_add(1, std::memory_order_relaxed);
 
-    const size_t fcs_len = pkt.RxAtrib.fcs_present ? 4 : 0;
-    if (pkt.Data.size() < 24 + sizeof(HeartbeatPayload) + fcs_len) return;
+    // Affiche la structure du 1er et du 50e paquet reçu pour diagnostic immédiat
+    if ((n == 0 || n == 50) && pkt.Data.size() >= 24) {
+        std::cerr << "[RX-PROBE] pkt#" << n << " len=" << pkt.Data.size()
+                  << " fc=0x" << std::hex << (int)pkt.Data[0] << (int)pkt.Data[1]
+                  << " sa=" << (int)pkt.Data[10] << ":" << (int)pkt.Data[11] << ":" << (int)pkt.Data[12]
+                  << std::dec << " rssi=" << (int)pkt.RxAtrib.rssi[0] << "/" << (int)pkt.RxAtrib.rssi[1] << "\n";
+    }
 
-    const uint8_t* dot11 = pkt.Data.data();
-    if (std::memcmp(dot11 + 10, kMagicMac, 6) != 0) return;
+    if (pkt.Data.size() < 24 + sizeof(HeartbeatPayload)) return;
 
-    const auto* hb = reinterpret_cast<const HeartbeatPayload*>(dot11 + 24);
-    if (hb->magic != kHeartbeatMagic) return;
+    // Recherche du magic "HBFH" (0x48424648) aux offsets 24 (Data 802.11) ou 26 (QoS Data)
+    const HeartbeatPayload* hb = nullptr;
+    for (size_t offset : {24, 26}) {
+        if (pkt.Data.size() >= offset + sizeof(HeartbeatPayload)) {
+            const auto* candidate = reinterpret_cast<const HeartbeatPayload*>(pkt.Data.data() + offset);
+            if (candidate->magic == kHeartbeatMagic) {
+                hb = candidate;
+                break;
+            }
+        }
+    }
+    if (!hb) return;
 
     auto now = std::chrono::steady_clock::now();
     int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
