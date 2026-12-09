@@ -60,6 +60,7 @@ static constexpr ChannelEntry CHANNEL_TABLE[TOTAL_CHANNELS] = {
     {149, 5745, 1}, {153, 5765, 1}, {157, 5785, 1}, {161, 5805, 1},
     {165, 5825, 1}
 };
+
 class JsonTraceLogger {
 public:
     explicit JsonTraceLogger(const char *filepath) {
@@ -158,6 +159,7 @@ private:
     uint64_t _k0;
     uint64_t _k1;
 };
+
 #pragma pack(push, 1)
 struct RadiotapHtStbcSgi {
     uint8_t  it_version = 0;
@@ -188,6 +190,7 @@ struct HeartbeatFrame {
     HeartbeatPayload body;
 };
 #pragma pack(pop)
+
 class Jaguar1FhssTransceiver {
 public:
     Jaguar1FhssTransceiver(IRadio &radio, JsonTraceLogger &logger, uint64_t k0, uint64_t k1)
@@ -214,54 +217,61 @@ public:
         return tx_caps.stbc_ok && tx_caps.sgi_ok;
     }
 
+    // Émet strictement sur les 13 canaux 2.4G puis les 25 canaux 5G sans jamais sauter de canal
     void RunTx(std::chrono::microseconds slot_duration) {
-        const auto epoch = std::chrono::steady_clock::now();
-        uint64_t abs_slot = 0;
-        uint64_t cached_cycle = 0;
+        uint64_t cycle_id = 1;
         uint8_t seq[TOTAL_CHANNELS];
 
         while (!_stop.load(std::memory_order_acquire)) {
-            const uint64_t cycle_id = (abs_slot / TOTAL_CHANNELS) + 1;
-            const uint8_t  slot     = static_cast<uint8_t>(abs_slot % TOTAL_CHANNELS);
+            _engine.BuildCycleSequence(cycle_id, seq);
+            auto band_epoch = std::chrono::steady_clock::now();
+            uint64_t band_slot_offset = 0;
 
-            if (cycle_id != cached_cycle) {
-                _engine.BuildCycleSequence(cycle_id, seq);
-                cached_cycle = cycle_id;
+            for (uint8_t slot = 0; slot < TOTAL_CHANNELS && !_stop.load(std::memory_order_acquire); ++slot) {
+                // Réinitialise l'horloge locale lors du changement physique de bande (slot 13)
+                if (slot == BAND_24G_COUNT) {
+                    band_epoch = std::chrono::steady_clock::now();
+                    band_slot_offset = 0;
+                }
+
+                const auto &ch = CHANNEL_TABLE[seq[slot]];
+                auto t0 = std::chrono::steady_clock::now();
+                _radio.FastRetune(ch.ieee_chan, true);
+                auto retune_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+
+                // Recale l'ancre si c'est le premier slot après le changement de bande
+                if (slot == 0 || slot == BAND_24G_COUNT) {
+                    band_epoch = std::chrono::steady_clock::now();
+                    band_slot_offset = 0;
+                }
+
+                HeartbeatFrame hb;
+                hb.body.cycle_id  = cycle_id;
+                hb.body.slot_idx  = slot;
+                hb.body.band_id   = ch.band_id;
+                hb.body.ieee_chan = ch.ieee_chan;
+
+                bool ok = _radio.send_packet(reinterpret_cast<const uint8_t *>(&hb), sizeof(hb));
+
+                _log.WriteEvent(
+                    "{\"ts_us\":%llu,\"role\":\"tx\",\"event\":\"hop_tx\",\"cycle\":%llu,"
+                    "\"band\":\"%s\",\"slot\":%u,\"ch\":%u,\"freq_mhz\":%u,"
+                    "\"retune_us\":%lld,\"bw_mhz\":20,\"stbc\":true,\"sgi\":true,\"hb_sent\":%s}\n",
+                    static_cast<unsigned long long>(_log.NowUs()),
+                    static_cast<unsigned long long>(cycle_id),
+                    (ch.band_id == 0) ? "2.4G" : "5.0G",
+                    slot, ch.ieee_chan, ch.freq_mhz,
+                    static_cast<long long>(retune_us),
+                    ok ? "true" : "false");
+
+                ++band_slot_offset;
+                std::this_thread::sleep_until(band_epoch + slot_duration * band_slot_offset);
             }
-
-            const auto &ch = CHANNEL_TABLE[seq[slot]];
-            auto t0 = std::chrono::steady_clock::now();
-            _radio.FastRetune(ch.ieee_chan, true);
-            auto retune_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - t0).count();
-
-            HeartbeatFrame hb;
-            hb.body.cycle_id  = cycle_id;
-            hb.body.slot_idx  = slot;
-            hb.body.band_id   = ch.band_id;
-            hb.body.ieee_chan = ch.ieee_chan;
-
-            bool ok = _radio.send_packet(reinterpret_cast<const uint8_t *>(&hb), sizeof(hb));
-
-            _log.WriteEvent(
-                "{\"ts_us\":%llu,\"role\":\"tx\",\"event\":\"hop_tx\",\"cycle\":%llu,"
-                "\"band\":\"%s\",\"slot\":%u,\"ch\":%u,\"freq_mhz\":%u,"
-                "\"retune_us\":%lld,\"bw_mhz\":20,\"stbc\":true,\"sgi\":true,\"hb_sent\":%s}\n",
-                static_cast<unsigned long long>(_log.NowUs()),
-                static_cast<unsigned long long>(cycle_id),
-                (ch.band_id == 0) ? "2.4G" : "5.0G",
-                slot, ch.ieee_chan, ch.freq_mhz,
-                static_cast<long long>(retune_us),
-                ok ? "true" : "false");
-
-            auto now = std::chrono::steady_clock::now();
-            uint64_t elapsed_slots = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(now - epoch).count() /
-                slot_duration.count());
-            abs_slot = (elapsed_slots >= abs_slot) ? (elapsed_slots + 1) : (abs_slot + 1);
-            std::this_thread::sleep_until(epoch + slot_duration * abs_slot);
+            ++cycle_id;
         }
     }
+
     void RunRx(std::chrono::microseconds tx_slot_duration) {
         const int64_t slot_us    = tx_slot_duration.count();
         const auto    hunt_dwell = tx_slot_duration / 2;
@@ -289,9 +299,9 @@ public:
                 const int64_t  phase_trim = _tsfl_phase_err_us.load(std::memory_order_acquire);
                 const int64_t  now_us     = static_cast<int64_t>(_log.NowUs());
 
-                // Vérifie le timeout réel en slots écoulés depuis le dernier Heartbeat reçu (max 45 slots = 900 ms)
+                // Décroche si aucun Heartbeat n'est reçu pendant 20 slots consécutifs (400 ms)
                 const int64_t since_last_hb_us = (now_us > anchor_us) ? (now_us - anchor_us) : 0;
-                if (since_last_hb_us > 45 * slot_us) {
+                if (since_last_hb_us > 20 * slot_us) {
                     _locked.store(false, std::memory_order_release);
                     _tsfl_ref_valid.store(false, std::memory_order_release);
                     last_tuned_abs = UINT64_MAX;
@@ -301,7 +311,7 @@ public:
                     continue;
                 }
 
-                // Détermine le slot cible : si le slot courant a déjà été réglé ou reçu, vise le suivant
+                // Prédiction du prochain slot dans le cycle TX
                 const int64_t  eff_anchor = anchor_us + phase_trim;
                 const int64_t  elapsed_us = (now_us > eff_anchor) ? (now_us - eff_anchor) : 0;
                 uint64_t target_abs_slot  = anchor_abs + static_cast<uint64_t>(elapsed_us / slot_us);
@@ -312,7 +322,6 @@ public:
                                           : (anchor_abs + 1);
                 }
 
-                // Dort jusqu'à 2,5 ms avant l'arrivée prévue du Heartbeat du slot cible
                 const int64_t target_hb_arrival_us = eff_anchor +
                     static_cast<int64_t>((target_abs_slot - anchor_abs) * slot_us);
                 const int64_t wake_us = target_hb_arrival_us - PRE_ARRIVAL_LEAD_US;
@@ -332,6 +341,12 @@ public:
                 _radio.FastRetune(ch.ieee_chan, true);
                 auto retune_us = std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - t0).count();
+
+                // Si la transition de bande a pris du temps, ré-aligne l'ancre sur le premier slot de la nouvelle bande
+                if (retune_us > 10000) {
+                    _anchor_abs_slot.store(target_abs_slot, std::memory_order_release);
+                    _anchor_time_us.store(static_cast<int64_t>(_log.NowUs()), std::memory_order_release);
+                }
 
                 last_tuned_abs = target_abs_slot;
 
@@ -395,6 +410,7 @@ public:
         _stop.store(true, std::memory_order_release);
         _radio.StopRxLoop();
     }
+
 private:
     void OnRxPacket(const Packet &pkt) {
         if (pkt.RxAtrib.crc_err || pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX) {
@@ -440,12 +456,10 @@ private:
                 const int64_t prev_err = _tsfl_phase_err_us.load(std::memory_order_acquire);
                 filtered_err_us = (3 * prev_err + raw_err_us) / 4;
                 _tsfl_phase_err_us.store(filtered_err_us, std::memory_order_release);
-
-                if (d_slots >= 38) {
-                    _ref_tsfl.store(hw_tsfl, std::memory_order_release);
-                    _ref_abs_slot.store(rx_abs_slot, std::memory_order_release);
-                }
             }
+            // Ré-ancre la référence matérielle à chaque réception intra-bande
+            _ref_tsfl.store(hw_tsfl, std::memory_order_release);
+            _ref_abs_slot.store(rx_abs_slot, std::memory_order_release);
         }
 
         constexpr int64_t USB_REAP_LATENCY_US = 350;
@@ -544,6 +558,7 @@ int main(int argc, char **argv) {
     cfg.rx.urbs                    = 8;
     cfg.tx.retry_limit             = 0;
     cfg.tuning.disable_cca         = is_tx;
+    cfg.tuning.disable_iqk         = true; // Supprime les ~450 ms de calibration IQK au changement de bande
     cfg.tuning.txpwr_by_rate       = true;
     cfg.tuning.regulation          = devourer::Regulation::ETSI;
     cfg.tuning.teardown_power_down = true;
@@ -579,7 +594,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    std::printf("[INFO] Mode %s actif (0b05:17d2) -> traces JSON dans '%s'\n",
+    std::printf("[INFO] Mode %s actif (0b05:17d2, disable_iqk=true) -> traces JSON dans '%s'\n",
                 is_tx ? "TX" : "RX", json_path);
 
     if (is_tx) {
@@ -594,4 +609,5 @@ int main(int argc, char **argv) {
     session.close();
     return 0;
 }
+
 
