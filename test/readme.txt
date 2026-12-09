@@ -1,3 +1,20 @@
+FHSS sur les 38 canaux 20 MHz 2,4 GHz + 5 GHz, STBC + SGI, Heartbeat et traces de réglages, 
+faire sur tous les cannaux de la bande avant de changer de bande
+openipc libdevourer.a jaguar1 0b05:17d2
+
+• Synchronisation TX / RX sans échange de table : 
+  L'émetteur et le récepteur partagent une clé secrète de 128 bits (k0, k1) et dérivent 
+  la séquence du cycle courant à partir de l'index de cycle (cycle_id).
+• Anti-collision inter-cycles : 
+  En injectant cycle_id et band_id dans SipHash, l'ordre des canaux change intégralement à 
+  chaque tour tout en éliminant toute transition entre bandes pendant les 13 premiers slots puis les 25 suivants.
+
+Saut de garde (chasse active) consiste à faire balayer activement le récepteur (RX) 
+à contre-courant du cycle de l'émetteur (TX) afin de provoquer une intersection statistique rapide, 
+tout en restant strictement à l'intérieur d'une seule bande (FastRetune en ~1,5 ms) avant de basculer de bande si rien n'est détecté.
+
+IRadio.h
+RxPacket.h
 
 
 gst-launch-1.0 \
