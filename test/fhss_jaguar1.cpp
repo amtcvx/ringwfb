@@ -265,7 +265,6 @@ public:
     void RunRx(std::chrono::microseconds tx_slot_duration) {
         const int64_t slot_us    = tx_slot_duration.count();
         const auto    hunt_dwell = tx_slot_duration / 2;
-        // Avance de garde matérielle : le RX se cale 2,5 ms avant l'arrivée attendue du Heartbeat
         constexpr int64_t PRE_ARRIVAL_LEAD_US = 2500;
 
         _slot_duration_us.store(slot_us, std::memory_order_release);
@@ -280,33 +279,51 @@ public:
         int      hunt_cursor    = static_cast<int>(BAND_24G_COUNT) - 1;
         uint8_t  sweeps_in_band = 0;
         uint64_t hunt_cycle     = 1;
+        uint64_t last_tuned_abs = UINT64_MAX;
         uint8_t  seq[TOTAL_CHANNELS];
 
         while (!_stop.load(std::memory_order_acquire)) {
             if (_locked.load(std::memory_order_acquire)) {
-                if (_missed_slots.fetch_add(1, std::memory_order_acq_rel) > 45) {
+                const uint64_t anchor_abs = _anchor_abs_slot.load(std::memory_order_acquire);
+                const int64_t  anchor_us  = _anchor_time_us.load(std::memory_order_acquire);
+                const int64_t  phase_trim = _tsfl_phase_err_us.load(std::memory_order_acquire);
+                const int64_t  now_us     = static_cast<int64_t>(_log.NowUs());
+
+                // Vérifie le timeout réel en slots écoulés depuis le dernier Heartbeat reçu (max 45 slots = 900 ms)
+                const int64_t since_last_hb_us = (now_us > anchor_us) ? (now_us - anchor_us) : 0;
+                if (since_last_hb_us > 45 * slot_us) {
                     _locked.store(false, std::memory_order_release);
-                    _missed_slots.store(0, std::memory_order_release);
                     _tsfl_ref_valid.store(false, std::memory_order_release);
+                    last_tuned_abs = UINT64_MAX;
                     _log.WriteEvent(
                         "{\"ts_us\":%llu,\"role\":\"rx\",\"event\":\"sync_lost\",\"state\":\"hunt\"}\n",
-                        static_cast<unsigned long long>(_log.NowUs()));
+                        static_cast<unsigned long long>(now_us));
                     continue;
                 }
 
-                // Lecture de l'ancre temporelle asservie sur le cristal matériel (tsfl)
-                const uint64_t anchor_abs  = _anchor_abs_slot.load(std::memory_order_acquire);
-                const int64_t  anchor_us   = _anchor_time_us.load(std::memory_order_acquire);
-                const int64_t  phase_trim  = _tsfl_phase_err_us.load(std::memory_order_acquire);
-                const int64_t  now_us      = static_cast<int64_t>(_log.NowUs());
+                // Détermine le slot cible : si le slot courant a déjà été réglé ou reçu, vise le suivant
+                const int64_t  eff_anchor = anchor_us + phase_trim;
+                const int64_t  elapsed_us = (now_us > eff_anchor) ? (now_us - eff_anchor) : 0;
+                uint64_t target_abs_slot  = anchor_abs + static_cast<uint64_t>(elapsed_us / slot_us);
 
-                // Estimation de l'instant d'arrivée du prochain Heartbeat corrigée par tsfl
-                const int64_t  eff_anchor  = anchor_us + phase_trim;
-                const int64_t  elapsed_us  = (now_us > eff_anchor) ? (now_us - eff_anchor) : 0;
-                const uint64_t cur_abs_slot = anchor_abs + static_cast<uint64_t>(elapsed_us / slot_us);
+                if (target_abs_slot <= anchor_abs || (last_tuned_abs != UINT64_MAX && target_abs_slot <= last_tuned_abs)) {
+                    target_abs_slot = (last_tuned_abs != UINT64_MAX && last_tuned_abs >= anchor_abs)
+                                          ? (last_tuned_abs + 1)
+                                          : (anchor_abs + 1);
+                }
 
-                const uint64_t c_id = (cur_abs_slot / TOTAL_CHANNELS) + 1;
-                const uint8_t  slot = static_cast<uint8_t>(cur_abs_slot % TOTAL_CHANNELS);
+                // Dort jusqu'à 2,5 ms avant l'arrivée prévue du Heartbeat du slot cible
+                const int64_t target_hb_arrival_us = eff_anchor +
+                    static_cast<int64_t>((target_abs_slot - anchor_abs) * slot_us);
+                const int64_t wake_us = target_hb_arrival_us - PRE_ARRIVAL_LEAD_US;
+                const int64_t sleep_us = wake_us - static_cast<int64_t>(_log.NowUs());
+
+                if (sleep_us > 250) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+                }
+
+                const uint64_t c_id = (target_abs_slot / TOTAL_CHANNELS) + 1;
+                const uint8_t  slot = static_cast<uint8_t>(target_abs_slot % TOTAL_CHANNELS);
 
                 _engine.BuildCycleSequence(c_id, seq);
                 const auto &ch = CHANNEL_TABLE[seq[slot]];
@@ -315,6 +332,8 @@ public:
                 _radio.FastRetune(ch.ieee_chan, true);
                 auto retune_us = std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - t0).count();
+
+                last_tuned_abs = target_abs_slot;
 
                 _log.WriteEvent(
                     "{\"ts_us\":%llu,\"role\":\"rx\",\"event\":\"hop_lock\",\"cycle\":%llu,"
@@ -326,17 +345,8 @@ public:
                     slot, ch.ieee_chan, ch.freq_mhz,
                     static_cast<long long>(retune_us),
                     static_cast<long long>(phase_trim));
-
-                // Réveil programmé exactement PRE_ARRIVAL_LEAD_US (2,5 ms) avant l'arrivée du prochain HB
-                const int64_t next_hb_arrival_us = eff_anchor +
-                    static_cast<int64_t>((cur_abs_slot - anchor_abs + 1) * slot_us);
-                const int64_t wake_target_us = next_hb_arrival_us - PRE_ARRIVAL_LEAD_US;
-                const int64_t sleep_us = wake_target_us - static_cast<int64_t>(_log.NowUs());
-
-                if (sleep_us > 250) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
-                }
             } else {
+                last_tuned_abs = UINT64_MAX;
                 _engine.BuildCycleSequence(hunt_cycle, seq);
                 uint8_t seq_pos = static_cast<uint8_t>(hunt_cursor);
                 const auto &ch = CHANNEL_TABLE[seq[seq_pos]];
@@ -407,35 +417,30 @@ private:
             return;
         }
 
-        const uint64_t rx_host_us   = _log.NowUs();
-        const uint64_t rx_abs_slot  = (hb.cycle_id - 1) * TOTAL_CHANNELS + hb.slot_idx;
-        const uint32_t hw_tsfl      = pkt.RxAtrib.tsfl; // Horloge silicium 32-bit en µs
-        const int64_t  slot_us      = _slot_duration_us.load(std::memory_order_acquire);
+        const uint64_t rx_host_us  = _log.NowUs();
+        const uint64_t rx_abs_slot = (hb.cycle_id - 1) * TOTAL_CHANNELS + hb.slot_idx;
+        const uint32_t hw_tsfl     = pkt.RxAtrib.tsfl;
+        const int64_t  slot_us     = _slot_duration_us.load(std::memory_order_acquire);
 
-        // Discriminateur de phase matériel basé sur le compteur libre RxAtrib.tsfl
         int64_t raw_err_us = 0;
         int64_t filtered_err_us = 0;
 
         if (!_tsfl_ref_valid.exchange(true, std::memory_order_acq_rel)) {
-            // Premier verrouillage : initialise la référence matérielle tsfl
             _ref_tsfl.store(hw_tsfl, std::memory_order_release);
             _ref_abs_slot.store(rx_abs_slot, std::memory_order_release);
             _tsfl_phase_err_us.store(0, std::memory_order_release);
         } else {
-            // Différence exacte sur le cristal 32-bit (gère le débordement toutes les ~71,5 min)
             const uint32_t dt_tsfl_u32 = hw_tsfl - _ref_tsfl.load(std::memory_order_acquire);
             const uint64_t d_slots     = rx_abs_slot - _ref_abs_slot.load(std::memory_order_acquire);
             const int64_t  expected_dt = static_cast<int64_t>(d_slots) * slot_us;
 
             raw_err_us = static_cast<int64_t>(dt_tsfl_u32) - expected_dt;
 
-            // Ramène l'erreur dans [-slot_us/2, +slot_us/2] et applique un filtre EMA (alpha = 1/4)
             if (raw_err_us > -slot_us / 2 && raw_err_us < slot_us / 2) {
                 const int64_t prev_err = _tsfl_phase_err_us.load(std::memory_order_acquire);
                 filtered_err_us = (3 * prev_err + raw_err_us) / 4;
                 _tsfl_phase_err_us.store(filtered_err_us, std::memory_order_release);
 
-                // Ré-ancre lentement la référence tsfl pour absorber la dérive thermique PPM du cristal
                 if (d_slots >= 38) {
                     _ref_tsfl.store(hw_tsfl, std::memory_order_release);
                     _ref_abs_slot.store(rx_abs_slot, std::memory_order_release);
@@ -443,11 +448,9 @@ private:
             }
         }
 
-        // Compensation de la latence de remontée USB (~350 µs sur Jaguar1 bulk-IN)
         constexpr int64_t USB_REAP_LATENCY_US = 350;
         _anchor_abs_slot.store(rx_abs_slot, std::memory_order_release);
         _anchor_time_us.store(static_cast<int64_t>(rx_host_us) - USB_REAP_LATENCY_US, std::memory_order_release);
-        _missed_slots.store(0, std::memory_order_release);
         _locked.store(true, std::memory_order_release);
 
         _log.WriteEvent(
@@ -472,7 +475,6 @@ private:
     std::atomic<bool>     _stop{false};
     std::atomic<bool>     _locked{false};
     std::atomic<bool>     _tsfl_ref_valid{false};
-    std::atomic<uint32_t> _missed_slots{0};
     std::atomic<uint32_t> _ref_tsfl{0};
     std::atomic<uint64_t> _ref_abs_slot{0};
     std::atomic<int64_t>  _tsfl_phase_err_us{0};
