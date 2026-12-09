@@ -11,7 +11,6 @@ sans ordre de démarrage
 => trace_rx.jsonl
 (./fhss_jaguar1 rx /tmp/my_rx_run.jsonl)
 
-
 */
 #include <atomic>
 #include <chrono>
@@ -216,46 +215,60 @@ public:
     }
 
     void RunTx(std::chrono::microseconds slot_duration) {
-        uint64_t cycle_id = 1;
+        const auto epoch = std::chrono::steady_clock::now();
+        uint64_t abs_slot = 0;
+        uint64_t cached_cycle = 0;
         uint8_t seq[TOTAL_CHANNELS];
 
         while (!_stop.load(std::memory_order_acquire)) {
-            _engine.BuildCycleSequence(cycle_id, seq);
+            const uint64_t cycle_id = (abs_slot / TOTAL_CHANNELS) + 1;
+            const uint8_t  slot     = static_cast<uint8_t>(abs_slot % TOTAL_CHANNELS);
 
-            for (uint8_t slot = 0; slot < TOTAL_CHANNELS && !_stop.load(std::memory_order_acquire); ++slot) {
-                const auto &ch = CHANNEL_TABLE[seq[slot]];
-
-                auto t0 = std::chrono::steady_clock::now();
-                _radio.FastRetune(ch.ieee_chan, true);
-                auto retune_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - t0).count();
-
-                HeartbeatFrame hb;
-                hb.body.cycle_id  = cycle_id;
-                hb.body.slot_idx  = slot;
-                hb.body.band_id   = ch.band_id;
-                hb.body.ieee_chan = ch.ieee_chan;
-
-                bool ok = _radio.send_packet(reinterpret_cast<const uint8_t *>(&hb), sizeof(hb));
-
-                _log.WriteEvent(
-                    "{\"ts_us\":%llu,\"role\":\"tx\",\"event\":\"hop_tx\",\"cycle\":%llu,"
-                    "\"band\":\"%s\",\"slot\":%u,\"ch\":%u,\"freq_mhz\":%u,"
-                    "\"retune_us\":%lld,\"bw_mhz\":20,\"stbc\":true,\"sgi\":true,\"hb_sent\":%s}\n",
-                    static_cast<unsigned long long>(_log.NowUs()),
-                    static_cast<unsigned long long>(cycle_id),
-                    (ch.band_id == 0) ? "2.4G" : "5.0G",
-                    slot, ch.ieee_chan, ch.freq_mhz,
-                    static_cast<long long>(retune_us),
-                    ok ? "true" : "false");
-
-                std::this_thread::sleep_until(t0 + slot_duration);
+            if (cycle_id != cached_cycle) {
+                _engine.BuildCycleSequence(cycle_id, seq);
+                cached_cycle = cycle_id;
             }
-            ++cycle_id;
+
+            const auto &ch = CHANNEL_TABLE[seq[slot]];
+            auto t0 = std::chrono::steady_clock::now();
+            _radio.FastRetune(ch.ieee_chan, true);
+            auto retune_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+
+            HeartbeatFrame hb;
+            hb.body.cycle_id  = cycle_id;
+            hb.body.slot_idx  = slot;
+            hb.body.band_id   = ch.band_id;
+            hb.body.ieee_chan = ch.ieee_chan;
+
+            bool ok = _radio.send_packet(reinterpret_cast<const uint8_t *>(&hb), sizeof(hb));
+
+            _log.WriteEvent(
+                "{\"ts_us\":%llu,\"role\":\"tx\",\"event\":\"hop_tx\",\"cycle\":%llu,"
+                "\"band\":\"%s\",\"slot\":%u,\"ch\":%u,\"freq_mhz\":%u,"
+                "\"retune_us\":%lld,\"bw_mhz\":20,\"stbc\":true,\"sgi\":true,\"hb_sent\":%s}\n",
+                static_cast<unsigned long long>(_log.NowUs()),
+                static_cast<unsigned long long>(cycle_id),
+                (ch.band_id == 0) ? "2.4G" : "5.0G",
+                slot, ch.ieee_chan, ch.freq_mhz,
+                static_cast<long long>(retune_us),
+                ok ? "true" : "false");
+
+            auto now = std::chrono::steady_clock::now();
+            uint64_t elapsed_slots = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(now - epoch).count() /
+                slot_duration.count());
+            abs_slot = (elapsed_slots >= abs_slot) ? (elapsed_slots + 1) : (abs_slot + 1);
+            std::this_thread::sleep_until(epoch + slot_duration * abs_slot);
         }
     }
     void RunRx(std::chrono::microseconds tx_slot_duration) {
-        const auto hunt_dwell = tx_slot_duration / 2;
+        const int64_t slot_us    = tx_slot_duration.count();
+        const auto    hunt_dwell = tx_slot_duration / 2;
+        // Avance de garde matérielle : le RX se cale 2,5 ms avant l'arrivée attendue du Heartbeat
+        constexpr int64_t PRE_ARRIVAL_LEAD_US = 2500;
+
+        _slot_duration_us.store(slot_us, std::memory_order_release);
 
         std::thread rx_worker([this]() {
             _radio.StartRxLoop([this](const Packet &pkt) {
@@ -271,20 +284,33 @@ public:
 
         while (!_stop.load(std::memory_order_acquire)) {
             if (_locked.load(std::memory_order_acquire)) {
-                if (_missed_slots.fetch_add(1, std::memory_order_acq_rel) > 15) {
+                if (_missed_slots.fetch_add(1, std::memory_order_acq_rel) > 45) {
                     _locked.store(false, std::memory_order_release);
                     _missed_slots.store(0, std::memory_order_release);
+                    _tsfl_ref_valid.store(false, std::memory_order_release);
                     _log.WriteEvent(
                         "{\"ts_us\":%llu,\"role\":\"rx\",\"event\":\"sync_lost\",\"state\":\"hunt\"}\n",
                         static_cast<unsigned long long>(_log.NowUs()));
                     continue;
                 }
 
-                uint64_t c_id = _sync_cycle_id.load(std::memory_order_acquire);
-                uint8_t  slot = _sync_slot.load(std::memory_order_acquire);
-                _engine.BuildCycleSequence(c_id, seq);
+                // Lecture de l'ancre temporelle asservie sur le cristal matériel (tsfl)
+                const uint64_t anchor_abs  = _anchor_abs_slot.load(std::memory_order_acquire);
+                const int64_t  anchor_us   = _anchor_time_us.load(std::memory_order_acquire);
+                const int64_t  phase_trim  = _tsfl_phase_err_us.load(std::memory_order_acquire);
+                const int64_t  now_us      = static_cast<int64_t>(_log.NowUs());
 
+                // Estimation de l'instant d'arrivée du prochain Heartbeat corrigée par tsfl
+                const int64_t  eff_anchor  = anchor_us + phase_trim;
+                const int64_t  elapsed_us  = (now_us > eff_anchor) ? (now_us - eff_anchor) : 0;
+                const uint64_t cur_abs_slot = anchor_abs + static_cast<uint64_t>(elapsed_us / slot_us);
+
+                const uint64_t c_id = (cur_abs_slot / TOTAL_CHANNELS) + 1;
+                const uint8_t  slot = static_cast<uint8_t>(cur_abs_slot % TOTAL_CHANNELS);
+
+                _engine.BuildCycleSequence(c_id, seq);
                 const auto &ch = CHANNEL_TABLE[seq[slot]];
+
                 auto t0 = std::chrono::steady_clock::now();
                 _radio.FastRetune(ch.ieee_chan, true);
                 auto retune_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -292,21 +318,24 @@ public:
 
                 _log.WriteEvent(
                     "{\"ts_us\":%llu,\"role\":\"rx\",\"event\":\"hop_lock\",\"cycle\":%llu,"
-                    "\"band\":\"%s\",\"slot\":%u,\"ch\":%u,\"freq_mhz\":%u,\"retune_us\":%lld}\n",
+                    "\"band\":\"%s\",\"slot\":%u,\"ch\":%u,\"freq_mhz\":%u,"
+                    "\"retune_us\":%lld,\"tsfl_phase_err_us\":%lld}\n",
                     static_cast<unsigned long long>(_log.NowUs()),
                     static_cast<unsigned long long>(c_id),
                     (ch.band_id == 0) ? "2.4G" : "5.0G",
                     slot, ch.ieee_chan, ch.freq_mhz,
-                    static_cast<long long>(retune_us));
+                    static_cast<long long>(retune_us),
+                    static_cast<long long>(phase_trim));
 
-                uint8_t next_slot = static_cast<uint8_t>(slot + 1);
-                if (next_slot >= TOTAL_CHANNELS) {
-                    next_slot = 0;
-                    _sync_cycle_id.store(c_id + 1, std::memory_order_release);
+                // Réveil programmé exactement PRE_ARRIVAL_LEAD_US (2,5 ms) avant l'arrivée du prochain HB
+                const int64_t next_hb_arrival_us = eff_anchor +
+                    static_cast<int64_t>((cur_abs_slot - anchor_abs + 1) * slot_us);
+                const int64_t wake_target_us = next_hb_arrival_us - PRE_ARRIVAL_LEAD_US;
+                const int64_t sleep_us = wake_target_us - static_cast<int64_t>(_log.NowUs());
+
+                if (sleep_us > 250) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
                 }
-                _sync_slot.store(next_slot, std::memory_order_release);
-
-                std::this_thread::sleep_until(t0 + tx_slot_duration);
             } else {
                 _engine.BuildCycleSequence(hunt_cycle, seq);
                 uint8_t seq_pos = static_cast<uint8_t>(hunt_cursor);
@@ -374,33 +403,67 @@ private:
 
         HeartbeatPayload hb{};
         std::memcpy(&hb, pkt.Data.data() + MAC_HDR_LEN, sizeof(hb));
-        if (hb.magic != 0x4A473148) {
+        if (hb.magic != 0x4A473148 || hb.cycle_id == 0) {
             return;
         }
 
-        uint64_t next_cycle = hb.cycle_id;
-        uint8_t  next_slot  = static_cast<uint8_t>(hb.slot_idx + 1);
-        if (next_slot >= TOTAL_CHANNELS) {
-            next_slot = 0;
-            ++next_cycle;
+        const uint64_t rx_host_us   = _log.NowUs();
+        const uint64_t rx_abs_slot  = (hb.cycle_id - 1) * TOTAL_CHANNELS + hb.slot_idx;
+        const uint32_t hw_tsfl      = pkt.RxAtrib.tsfl; // Horloge silicium 32-bit en µs
+        const int64_t  slot_us      = _slot_duration_us.load(std::memory_order_acquire);
+
+        // Discriminateur de phase matériel basé sur le compteur libre RxAtrib.tsfl
+        int64_t raw_err_us = 0;
+        int64_t filtered_err_us = 0;
+
+        if (!_tsfl_ref_valid.exchange(true, std::memory_order_acq_rel)) {
+            // Premier verrouillage : initialise la référence matérielle tsfl
+            _ref_tsfl.store(hw_tsfl, std::memory_order_release);
+            _ref_abs_slot.store(rx_abs_slot, std::memory_order_release);
+            _tsfl_phase_err_us.store(0, std::memory_order_release);
+        } else {
+            // Différence exacte sur le cristal 32-bit (gère le débordement toutes les ~71,5 min)
+            const uint32_t dt_tsfl_u32 = hw_tsfl - _ref_tsfl.load(std::memory_order_acquire);
+            const uint64_t d_slots     = rx_abs_slot - _ref_abs_slot.load(std::memory_order_acquire);
+            const int64_t  expected_dt = static_cast<int64_t>(d_slots) * slot_us;
+
+            raw_err_us = static_cast<int64_t>(dt_tsfl_u32) - expected_dt;
+
+            // Ramène l'erreur dans [-slot_us/2, +slot_us/2] et applique un filtre EMA (alpha = 1/4)
+            if (raw_err_us > -slot_us / 2 && raw_err_us < slot_us / 2) {
+                const int64_t prev_err = _tsfl_phase_err_us.load(std::memory_order_acquire);
+                filtered_err_us = (3 * prev_err + raw_err_us) / 4;
+                _tsfl_phase_err_us.store(filtered_err_us, std::memory_order_release);
+
+                // Ré-ancre lentement la référence tsfl pour absorber la dérive thermique PPM du cristal
+                if (d_slots >= 38) {
+                    _ref_tsfl.store(hw_tsfl, std::memory_order_release);
+                    _ref_abs_slot.store(rx_abs_slot, std::memory_order_release);
+                }
+            }
         }
 
-        _sync_cycle_id.store(next_cycle, std::memory_order_release);
-        _sync_slot.store(next_slot, std::memory_order_release);
+        // Compensation de la latence de remontée USB (~350 µs sur Jaguar1 bulk-IN)
+        constexpr int64_t USB_REAP_LATENCY_US = 350;
+        _anchor_abs_slot.store(rx_abs_slot, std::memory_order_release);
+        _anchor_time_us.store(static_cast<int64_t>(rx_host_us) - USB_REAP_LATENCY_US, std::memory_order_release);
         _missed_slots.store(0, std::memory_order_release);
         _locked.store(true, std::memory_order_release);
 
         _log.WriteEvent(
             "{\"ts_us\":%llu,\"role\":\"rx\",\"event\":\"hb_hit\",\"cycle\":%llu,"
             "\"band\":\"%s\",\"slot\":%u,\"ch\":%u,\"phy\":{\"stbc\":%u,\"sgi\":%u,"
-            "\"rssi_a\":%u,\"rssi_b\":%u,\"snr_a\":%d,\"tsfl\":%u}}\n",
-            static_cast<unsigned long long>(_log.NowUs()),
+            "\"rssi_a\":%u,\"rssi_b\":%u,\"snr_a\":%d,\"tsfl\":%u,"
+            "\"tsfl_raw_err_us\":%lld,\"tsfl_filt_err_us\":%lld}}\n",
+            static_cast<unsigned long long>(rx_host_us),
             static_cast<unsigned long long>(hb.cycle_id),
             (hb.band_id == 0) ? "2.4G" : "5.0G",
             hb.slot_idx, hb.ieee_chan,
             pkt.RxAtrib.stbc, pkt.RxAtrib.sgi,
             pkt.RxAtrib.rssi[0], pkt.RxAtrib.rssi[1],
-            pkt.RxAtrib.snr[0], pkt.RxAtrib.tsfl);
+            pkt.RxAtrib.snr[0], hw_tsfl,
+            static_cast<long long>(raw_err_us),
+            static_cast<long long>(filtered_err_us));
     }
 
     IRadio &_radio;
@@ -408,9 +471,14 @@ private:
     FhssSequenceEngine _engine;
     std::atomic<bool>     _stop{false};
     std::atomic<bool>     _locked{false};
+    std::atomic<bool>     _tsfl_ref_valid{false};
     std::atomic<uint32_t> _missed_slots{0};
-    std::atomic<uint64_t> _sync_cycle_id{1};
-    std::atomic<uint8_t>  _sync_slot{0};
+    std::atomic<uint32_t> _ref_tsfl{0};
+    std::atomic<uint64_t> _ref_abs_slot{0};
+    std::atomic<int64_t>  _tsfl_phase_err_us{0};
+    std::atomic<int64_t>  _slot_duration_us{20000};
+    std::atomic<uint64_t> _anchor_abs_slot{0};
+    std::atomic<int64_t>  _anchor_time_us{0};
 };
 
 static Jaguar1FhssTransceiver *g_xcvr = nullptr;
