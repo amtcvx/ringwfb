@@ -32,7 +32,7 @@ constexpr uint32_t kHeartbeatMagic   = 0x48424648; // "HBFH"
 constexpr uint8_t  kBurstCount       = 5;
 constexpr uint16_t kBurstPeriodUs    = 2000;       // 5 salves espacées de 2 ms
 constexpr int      kSlotDwellMs      = 10;         // 10 ms par canal
-constexpr int      kInterBandGuardMs = 300;        // Garde pour bascule ~275 ms
+constexpr int      kInterBandGuardMs = 550;        // Couvre le pic mesuré de 507 ms (IQK)
 
 constexpr uint64_t kSipKey0 = 0x0123456789ABCDEFULL;
 constexpr uint64_t kSipKey1 = 0xFEDCBA9876543210ULL;
@@ -60,7 +60,6 @@ struct __attribute__((packed)) HeartbeatPayload {
     uint8_t  reserved        = 0;
     uint64_t tsf_us          = 0;
 };
-
 class BandHopPermuter {
 public:
     BandHopPermuter(uint64_t key0, uint64_t key1) : k0_(key0), k1_(key1) {}
@@ -142,7 +141,6 @@ inline void tune_channel_band_aware(IRadio* radio, uint8_t target_ch, int& curre
 
     radio->FastRetune(target_ch, /*cache_rf=*/true);
 }
-
 void run_tx_mode(IRadio* radio, std::atomic<bool>& running) {
     BandHopPermuter permuter(kSipKey0, kSipKey1);
 
@@ -152,7 +150,7 @@ void run_tx_mode(IRadio* radio, std::atomic<bool>& running) {
     init_ch.ChannelOffset = 0;
     init_ch.ChannelWidth  = CHANNEL_WIDTH_20;
     radio->InitWrite(init_ch);
-    radio->SetCcaMode(true);
+    radio->SetCcaMode(true); // Désactive le CSMA/CA pour des salves sans latence
 
     std::vector<uint8_t> pkt(sizeof(RadiotapTxHeader) + 24 + sizeof(HeartbeatPayload), 0);
     auto* rt = reinterpret_cast<RadiotapTxHeader*>(pkt.data());
@@ -237,10 +235,19 @@ void run_tx_mode(IRadio* radio, std::atomic<bool>& running) {
         ++cycle_id;
     }
 }
-
 namespace {
 
 enum class RxState { ACQUIRING, LOCKED };
+
+struct ChannelMetrics {
+    std::atomic<uint32_t> rx_pkts{0};
+    std::atomic<uint8_t>  rssi_a{0};
+    std::atomic<uint8_t>  rssi_b{0};
+    std::atomic<int8_t>   snr_a{0};
+    std::atomic<int8_t>   snr_b{0};
+    std::atomic<uint8_t>  stbc{0};
+    std::atomic<uint8_t>  sgi{0};
+};
 
 struct SyncContext {
     std::atomic<RxState>  state{RxState::ACQUIRING};
@@ -252,9 +259,12 @@ struct SyncContext {
     uint8_t  rx_sgi       = 0;
     uint8_t  rssi_a       = 0;
     uint8_t  rssi_b       = 0;
+    int8_t   snr_a        = 0;
+    int8_t   snr_b        = 0;
     uint64_t last_tx_tsf  = 0;
     int64_t  slot_t0_ns   = 0;
     int64_t  last_rx_ns   = 0;
+    ChannelMetrics ch_stats[200];
 };
 
 void handle_rx_packet(const Packet& pkt, SyncContext& sync) {
@@ -275,6 +285,17 @@ void handle_rx_packet(const Packet& pkt, SyncContext& sync) {
         now.time_since_epoch()).count();
     int64_t offset_ns = static_cast<int64_t>(hb->burst_idx) * hb->burst_period_us * 1000LL;
 
+    if (hb->channel < 200) {
+        auto& m = sync.ch_stats[hb->channel];
+        m.rx_pkts.fetch_add(1, std::memory_order_relaxed);
+        m.rssi_a.store(pkt.RxAtrib.rssi[0], std::memory_order_relaxed);
+        m.rssi_b.store(pkt.RxAtrib.rssi[1], std::memory_order_relaxed);
+        m.snr_a.store(pkt.RxAtrib.snr[0], std::memory_order_relaxed);
+        m.snr_b.store(pkt.RxAtrib.snr[1], std::memory_order_relaxed);
+        m.stbc.store(pkt.RxAtrib.stbc, std::memory_order_relaxed);
+        m.sgi.store(pkt.RxAtrib.sgi, std::memory_order_relaxed);
+    }
+
     uint32_t g = sync.seq_gen.load(std::memory_order_relaxed);
     sync.seq_gen.store(g + 1, std::memory_order_release);
 
@@ -285,6 +306,8 @@ void handle_rx_packet(const Packet& pkt, SyncContext& sync) {
     sync.rx_sgi       = pkt.RxAtrib.sgi;
     sync.rssi_a       = pkt.RxAtrib.rssi[0];
     sync.rssi_b       = pkt.RxAtrib.rssi[1];
+    sync.snr_a        = pkt.RxAtrib.snr[0];
+    sync.snr_b        = pkt.RxAtrib.snr[1];
     sync.last_tx_tsf  = hb->tsf_us;
     sync.slot_t0_ns   = now_ns - offset_ns;
     sync.last_rx_ns   = now_ns;
@@ -293,6 +316,47 @@ void handle_rx_packet(const Packet& pkt, SyncContext& sync) {
     sync.state.store(RxState::LOCKED, std::memory_order_release);
 }
 
+void print_cycle_rssi_summary(uint32_t cycle, SyncContext& sync) {
+    const std::vector<uint8_t> all_channels = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+        36, 40, 44, 48, 52, 56, 60, 64,
+        100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
+        149, 153, 157, 161, 165
+    };
+
+    uint32_t total_rx = 0;
+    uint32_t active_ch = 0;
+    uint32_t sum_rssi_a = 0, sum_rssi_b = 0;
+
+    std::cerr << "\n=== [RX-STATS] Fin Cycle " << cycle << " (38 canaux) ===\n";
+    for (uint8_t ch : all_channels) {
+        auto& m = sync.ch_stats[ch];
+        uint32_t cnt = m.rx_pkts.exchange(0, std::memory_order_relaxed);
+        uint8_t ra   = m.rssi_a.load(std::memory_order_relaxed);
+        uint8_t rb   = m.rssi_b.load(std::memory_order_relaxed);
+        int8_t  sa   = m.snr_a.load(std::memory_order_relaxed);
+        int8_t  sb   = m.snr_b.load(std::memory_order_relaxed);
+
+        if (cnt > 0) {
+            ++active_ch;
+            total_rx   += cnt;
+            sum_rssi_a += ra;
+            sum_rssi_b += rb;
+        }
+
+        std::cerr << "  CH " << static_cast<int>(ch)
+                  << " (" << (ch <= 14 ? "2.4G" : "5G  ") << ") : "
+                  << cnt << "/" << static_cast<int>(kBurstCount) << " pkts | "
+                  << "RSSI A/B=" << static_cast<int>(ra) << "/" << static_cast<int>(rb) << " | "
+                  << "SNR A/B=" << static_cast<int>(sa) << "/" << static_cast<int>(sb) << " dB\n";
+    }
+
+    int avg_ra = active_ch ? static_cast<int>(sum_rssi_a / active_ch) : 0;
+    int avg_rb = active_ch ? static_cast<int>(sum_rssi_b / active_ch) : 0;
+    std::cerr << "  -> Canaux reçus: " << active_ch << "/38 | "
+              << "Paquets totaux: " << total_rx << "/190 | "
+              << "RSSI moyen A/B: " << avg_ra << "/" << avg_rb << "\n\n";
+}
 void run_active_hunt(IRadio* radio, int& current_band, SyncContext& sync, std::atomic<bool>& running) {
     const std::vector<uint8_t> ch_2g4 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
     const std::vector<uint8_t> ch_5g  = {
@@ -305,7 +369,7 @@ void run_active_hunt(IRadio* radio, int& current_band, SyncContext& sync, std::a
         std::chrono::steady_clock::now().time_since_epoch().count()));
     std::uniform_int_distribution<int> jitter_us(0, 800);
 
-    const auto band_hunt_budget = std::chrono::milliseconds(1150);
+    const auto band_hunt_budget = std::chrono::milliseconds(1300);
     const auto hunt_step_time   = std::chrono::microseconds(4500);
 
     while (running.load() && sync.state.load(std::memory_order_acquire) == RxState::ACQUIRING) {
@@ -366,7 +430,8 @@ void run_rx_mode(IRadio* radio, std::atomic<bool>& running) {
     const auto inter_band_guard = std::chrono::milliseconds(kInterBandGuardMs);
 
     auto read_sync_snapshot = [&](uint32_t& c, uint8_t& s, uint8_t& ch,
-                                  uint8_t& stbc, uint8_t& sgi, uint8_t& ra, uint8_t& rb,
+                                  uint8_t& stbc, uint8_t& sgi,
+                                  uint8_t& ra, uint8_t& rb, int8_t& sa, int8_t& sb,
                                   int64_t& t0_ns, int64_t& rx_ns) {
         uint32_t g1, g2;
         do {
@@ -379,6 +444,8 @@ void run_rx_mode(IRadio* radio, std::atomic<bool>& running) {
             sgi   = sync.rx_sgi;
             ra    = sync.rssi_a;
             rb    = sync.rssi_b;
+            sa    = sync.snr_a;
+            sb    = sync.snr_b;
             t0_ns = sync.slot_t0_ns;
             rx_ns = sync.last_rx_ns;
             g2    = sync.seq_gen.load(std::memory_order_acquire);
@@ -393,16 +460,18 @@ void run_rx_mode(IRadio* radio, std::atomic<bool>& running) {
 
         uint32_t cycle = 0;
         uint8_t  slot = 0, ch = 0, stbc = 0, sgi = 0, ra = 0, rb = 0;
+        int8_t   sa = 0, sb = 0;
         int64_t  t0_ns = 0, last_rx_ns = 0;
-        read_sync_snapshot(cycle, slot, ch, stbc, sgi, ra, rb, t0_ns, last_rx_ns);
+        read_sync_snapshot(cycle, slot, ch, stbc, sgi, ra, rb, sa, sb, t0_ns, last_rx_ns);
 
         auto anchor_t0 = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(t0_ns));
-        std::cerr << "[RX-LOCK] Verrouillé cycle=" << cycle
+        std::cerr << "[RX-LOCK] Accroché cycle=" << cycle
                   << " slot=" << static_cast<int>(slot)
                   << " ch=" << static_cast<int>(ch)
                   << " STBC=" << static_cast<int>(stbc)
                   << " SGI=" << static_cast<int>(sgi)
-                  << " RSSI_AB=" << static_cast<int>(ra) << "/" << static_cast<int>(rb) << "\n";
+                  << " RSSI_AB=" << static_cast<int>(ra) << "/" << static_cast<int>(rb)
+                  << " SNR_AB=" << static_cast<int>(sa) << "/" << static_cast<int>(sb) << "dB\n";
 
         while (running.load() && sync.state.load(std::memory_order_acquire) == RxState::LOCKED) {
             std::vector<uint8_t> hop_plan = permuter.build_cycle_plan(cycle);
@@ -410,8 +479,10 @@ void run_rx_mode(IRadio* radio, std::atomic<bool>& running) {
             for (; slot < hop_plan.size() && running.load(); ++slot) {
                 uint32_t snap_c = 0;
                 uint8_t  snap_s = 0, snap_ch = 0, snap_stbc = 0, snap_sgi = 0, snap_ra = 0, snap_rb = 0;
+                int8_t   snap_sa = 0, snap_sb = 0;
                 int64_t  snap_t0_ns = 0, snap_rx_ns = 0;
-                read_sync_snapshot(snap_c, snap_s, snap_ch, snap_stbc, snap_sgi, snap_ra, snap_rb, snap_t0_ns, snap_rx_ns);
+                read_sync_snapshot(snap_c, snap_s, snap_ch, snap_stbc, snap_sgi,
+                                   snap_ra, snap_rb, snap_sa, snap_sb, snap_t0_ns, snap_rx_ns);
 
                 if (snap_c == cycle && snap_s == slot) {
                     anchor_t0 = std::chrono::steady_clock::time_point(
@@ -421,10 +492,14 @@ void run_rx_mode(IRadio* radio, std::atomic<bool>& running) {
                 auto last_rx_tp = std::chrono::steady_clock::time_point(
                     std::chrono::nanoseconds(snap_rx_ns));
 
-                if (std::chrono::steady_clock::now() - last_rx_tp > std::chrono::milliseconds(2200)) {
+                if (std::chrono::steady_clock::now() - last_rx_tp > std::chrono::milliseconds(2600)) {
                     std::cerr << "[RX-LOST] Perte de signal -> retour chasse active\n";
                     sync.state.store(RxState::ACQUIRING, std::memory_order_release);
                     break;
+                }
+
+                if (slot == 37) {
+                    print_cycle_rssi_summary(cycle, sync);
                 }
 
                 uint8_t  next_slot  = (slot + 1) % 38;
@@ -455,7 +530,6 @@ void run_rx_mode(IRadio* radio, std::atomic<bool>& running) {
     radio->StopRxLoop();
     if (rx_reader.joinable()) rx_reader.join();
 }
-
 namespace {
 std::atomic<bool> g_running{true};
 void signal_handler(int) { g_running.store(false); }
@@ -514,12 +588,15 @@ int main(int argc, char** argv) {
     logger->set_level(Logger::Level::Debug);
 
     devourer::DeviceConfig cfg;
-    cfg.debug.log_writes = false;
+    cfg.debug.log_writes = true;
     cfg.tx.report = (mode == "tx") ? kBurstCount : 0;
 
     WiFiDriver driver(logger);
     auto radio = driver.CreateRadio(handle, ctx, nullptr, cfg);
-    radio->SetTxPowerOffsetQdb(-40);
+
+    if (mode == "tx") {
+        radio->SetTxPowerOffsetQdb(-40); // -10 dB pour éviter la saturation LNA sur banc
+    }
 
     auto caps = radio->GetAdapterCaps();
     std::cerr << "[INIT] Mode=" << mode << " Dev=#" << dev_index
@@ -543,3 +620,4 @@ int main(int argc, char** argv) {
     libusb_exit(ctx);
     return 0;
 }
+
