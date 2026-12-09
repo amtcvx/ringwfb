@@ -21,6 +21,7 @@ gst-launch-1.0 \
 
 gst-launch-1.0 \
   udpsrc port=5001 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
+  rtpjitterbuffer latency=60 drop-on-latency=true ! \
   rtph265depay ! \
   h265parse ! \
   avdec_h265 ! \
