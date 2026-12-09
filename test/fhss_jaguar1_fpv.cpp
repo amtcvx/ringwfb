@@ -160,12 +160,14 @@ public:
         for (uint8_t i = 0; i < BAND_24G_COUNT; ++i) idx_24g[i] = i;
         for (uint8_t i = 0; i < BAND_5G_COUNT; ++i)  idx_5g[i]  = static_cast<uint8_t>(BAND_24G_COUNT + i);
 
+        // Mélange strict des 13 premiers slots (Bande 0 : 2,4 GHz)
         for (int i = static_cast<int>(BAND_24G_COUNT) - 1; i > 0; --i) {
             uint64_t rnd = siphash24(_k0, _k1, cycle_id, 0, static_cast<uint64_t>(i));
             int j = static_cast<int>(rnd % static_cast<uint64_t>(i + 1));
             std::swap(idx_24g[i], idx_24g[j]);
         }
 
+        // Mélange strict des 25 slots suivants (Bande 1 : 5 GHz)
         for (int i = static_cast<int>(BAND_5G_COUNT) - 1; i > 0; --i) {
             uint64_t rnd = siphash24(_k0, _k1, cycle_id, 1, static_cast<uint64_t>(i));
             int j = static_cast<int>(rnd % static_cast<uint64_t>(i + 1));
@@ -606,36 +608,47 @@ private:
 
                 const uint64_t now_us = _log.NowUs();
                 const uint64_t total_v = _rx_vid_pkts.fetch_add(1, std::memory_order_relaxed) + 1;
+                _rx_win_pkts.fetch_add(1, std::memory_order_relaxed);
                 _rx_win_bytes.fetch_add(vhdr.payload_len, std::memory_order_relaxed);
 
                 uint32_t prev_seq = _last_vid_seq.exchange(vhdr.video_seq, std::memory_order_relaxed);
                 if (prev_seq != 0 && vhdr.video_seq > prev_seq + 1) {
-                    _rx_lost_pkts.fetch_add(vhdr.video_seq - prev_seq - 1, std::memory_order_relaxed);
+                    const uint64_t gap = vhdr.video_seq - prev_seq - 1;
+                    _rx_lost_pkts.fetch_add(gap, std::memory_order_relaxed);
+                    _rx_win_lost.fetch_add(gap, std::memory_order_relaxed);
                 }
 
                 uint64_t win_start = _rx_win_start_us.load(std::memory_order_relaxed);
                 if (win_start == 0) {
                     _rx_win_start_us.store(now_us, std::memory_order_relaxed);
                 } else if (now_us - win_start >= 500000) {
-                    const uint64_t bytes = _rx_win_bytes.exchange(0, std::memory_order_relaxed);
+                    const uint64_t bytes    = _rx_win_bytes.exchange(0, std::memory_order_relaxed);
+                    const uint64_t win_pkts = _rx_win_pkts.exchange(0, std::memory_order_relaxed);
+                    const uint64_t win_lost = _rx_win_lost.exchange(0, std::memory_order_relaxed);
                     _rx_win_start_us.store(now_us, std::memory_order_relaxed);
+
                     const double rx_rate_kbps =
                         (static_cast<double>(bytes) * 8000.0) / static_cast<double>(now_us - win_start);
 
-                    const uint64_t lost = _rx_lost_pkts.load(std::memory_order_relaxed);
+                    const uint64_t lost     = _rx_lost_pkts.load(std::memory_order_relaxed);
                     const uint64_t expected = total_v + lost;
-                    const double loss_pct = (expected > 0)
+                    const double loss_pct   = (expected > 0)
                         ? (100.0 * static_cast<double>(lost) / static_cast<double>(expected))
+                        : 0.0;
+
+                    const uint64_t win_expected = win_pkts + win_lost;
+                    const double win_loss_pct   = (win_expected > 0)
+                        ? (100.0 * static_cast<double>(win_lost) / static_cast<double>(win_expected))
                         : 0.0;
 
                     _log.WriteEvent(
                         "{\"ts_us\":%llu,\"role\":\"rx\",\"event\":\"vid_rx\",\"total_pkts\":%llu,"
-                        "\"lost_pkts\":%llu,\"loss_pct\":%.2f,\"rx_rate_kbps\":%.1f,"
-                        "\"last_seq\":%u,\"rssi_a\":%u,\"snr_a\":%d}\n",
+                        "\"lost_pkts\":%llu,\"loss_pct\":%.2f,\"win_loss_pct\":%.2f,"
+                        "\"rx_rate_kbps\":%.1f,\"last_seq\":%u,\"rssi_a\":%u,\"snr_a\":%d}\n",
                         static_cast<unsigned long long>(now_us),
                         static_cast<unsigned long long>(total_v),
                         static_cast<unsigned long long>(lost),
-                        loss_pct, rx_rate_kbps,
+                        loss_pct, win_loss_pct, rx_rate_kbps,
                         vhdr.video_seq,
                         pkt.RxAtrib.rssi[0], pkt.RxAtrib.snr[0]);
                 }
@@ -723,6 +736,8 @@ private:
     std::atomic<uint64_t> _udp_drop_pkts{0};
     std::atomic<uint64_t> _rx_vid_pkts{0};
     std::atomic<uint64_t> _rx_lost_pkts{0};
+    std::atomic<uint64_t> _rx_win_pkts{0};
+    std::atomic<uint64_t> _rx_win_lost{0};
     std::atomic<uint64_t> _rx_win_bytes{0};
     std::atomic<uint64_t> _rx_win_start_us{0};
     std::atomic<uint32_t> _last_vid_seq{0};
