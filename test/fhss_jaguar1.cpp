@@ -264,7 +264,7 @@ public:
     void RunRx(std::chrono::microseconds tx_slot_duration) {
         const int64_t slot_us    = tx_slot_duration.count();
         const auto    hunt_dwell = tx_slot_duration / 2;
-        constexpr int64_t PRE_ARRIVAL_LEAD_US = 2500;
+        constexpr int64_t PRE_ARRIVAL_LEAD_US = 4500;
 
         _slot_duration_us.store(slot_us, std::memory_order_release);
 
@@ -289,9 +289,9 @@ public:
                 const int64_t  phase_trim  = _tsfl_phase_err_us.load(std::memory_order_acquire);
                 const int64_t  now_us      = static_cast<int64_t>(_log.NowUs());
 
-                // Décroche si aucun Heartbeat n'est reçu pendant 25 slots (500 ms)
+                // Tolérance de 45 slots (900 ms) pour couvrir la traversée complète + la bascule inter-bandes
                 const int64_t since_last_hb_us = (now_us > last_hb_us) ? (now_us - last_hb_us) : 0;
-                if (since_last_hb_us > 25 * slot_us) {
+                if (since_last_hb_us > 45 * slot_us) {
                     _locked.store(false, std::memory_order_release);
                     _tsfl_ref_valid.store(false, std::memory_order_release);
                     _waiting_band_entry.store(false, std::memory_order_release);
@@ -302,7 +302,7 @@ public:
                     continue;
                 }
 
-                // Si le RX vient de basculer de bande et attend le premier Heartbeat rapide (slot 2 ou 15)
+                // En embuscade sur le slot d'entrée de bande (slot 2 ou 15) : attend le Heartbeat du TX
                 if (_waiting_band_entry.load(std::memory_order_acquire)) {
                     std::this_thread::sleep_for(std::chrono::microseconds(500));
                     continue;
@@ -321,10 +321,9 @@ public:
                 const uint64_t c_id = (target_abs_slot / TOTAL_CHANNELS) + 1;
                 const uint8_t  slot = static_cast<uint8_t>(target_abs_slot % TOTAL_CHANNELS);
 
-                // Transition de bande détectée (slot 0 ou slot 13) : bascule et se cale en embuscade sur slot 2 ou 15
+                // Transition de bande (slot 0 ou 13) : bascule physiquement et se place sur le slot 2 ou 15
                 if (slot == 0 || slot == BAND_24G_COUNT) {
                     _engine.BuildCycleSequence(c_id, seq);
-                    // Effectue la bascule physique de bande sur le slot 0 (ou 13) puis se place sur le slot 2 (ou 15)
                     const uint8_t entry_slot = static_cast<uint8_t>(slot + 2);
                     const auto &ch_first = CHANNEL_TABLE[seq[slot]];
                     const auto &ch_entry = CHANNEL_TABLE[seq[entry_slot]];
@@ -337,6 +336,9 @@ public:
 
                     const uint64_t entry_abs_slot = (c_id - 1) * TOTAL_CHANNELS + entry_slot;
                     last_tuned_abs = entry_abs_slot;
+
+                    // Réarme le compteur de garde pour laisser le TX finir sa propre bascule (~250 ms)
+                    _last_real_hb_us.store(static_cast<int64_t>(_log.NowUs()), std::memory_order_release);
                     _waiting_band_entry.store(true, std::memory_order_release);
 
                     _log.WriteEvent(
@@ -489,7 +491,6 @@ private:
 
         _last_real_hb_us.store(static_cast<int64_t>(rx_host_us), std::memory_order_release);
 
-        // Ré-ancre l'horloge sur le slot d'entrée de bande (slot 2 ou 15) et sur tous les slots stables
         const bool was_locked = _locked.load(std::memory_order_acquire);
         if (!was_locked || was_trapped || !is_band_transition_slot) {
             constexpr int64_t USB_REAP_LATENCY_US = 350;
