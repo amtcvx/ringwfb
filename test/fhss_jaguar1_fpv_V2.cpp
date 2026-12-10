@@ -496,7 +496,8 @@ public:
                         std::this_thread::sleep_for(std::chrono::microseconds(500));
                         continue;
                     }
-                    const uint64_t catch_abs  = last_tuned_abs + 6;
+                    // Saut de +10 slots (200 ms) pour se placer devant l'émetteur même en cas de retard USB
+                    const uint64_t catch_abs  = last_tuned_abs + 10;
                     const uint64_t catch_cid  = (catch_abs / TOTAL_CHANNELS) + 1;
                     const uint8_t  catch_slot = static_cast<uint8_t>(catch_abs % TOTAL_CHANNELS);
 
@@ -535,10 +536,12 @@ public:
                 const uint64_t c_id = (target_abs_slot / TOTAL_CHANNELS) + 1;
                 const uint8_t  slot = static_cast<uint8_t>(target_abs_slot % TOTAL_CHANNELS);
 
-                if (slot == 0 || slot == BAND_24G_COUNT) {
+                // Déclenche le piège même si le RX arrive en retard sur le slot 1 ou le slot 14
+                if (slot == 0 || slot == 1 || slot == BAND_24G_COUNT || slot == (BAND_24G_COUNT + 1)) {
                     _engine.BuildCycleSequence(c_id, seq);
-                    const uint8_t entry_slot = static_cast<uint8_t>(slot + 2);
-                    const auto &ch_first = CHANNEL_TABLE[seq[slot]];
+                    const uint8_t base_slot  = (slot <= 1) ? 0 : static_cast<uint8_t>(BAND_24G_COUNT);
+                    const uint8_t entry_slot = static_cast<uint8_t>(base_slot + 2);
+                    const auto &ch_first = CHANNEL_TABLE[seq[base_slot]];
                     const auto &ch_entry = CHANNEL_TABLE[seq[entry_slot]];
 
                     auto t0 = std::chrono::steady_clock::now();
@@ -646,6 +649,7 @@ public:
         _stop.store(true, std::memory_order_release);
         _radio.StopRxLoop();
     }
+
 private:
     void OnRxPacket(const Packet &pkt) {
         if (pkt.RxAtrib.crc_err || pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX) {
