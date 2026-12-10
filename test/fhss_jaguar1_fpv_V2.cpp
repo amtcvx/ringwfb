@@ -3,6 +3,11 @@ g++ -std=c++20 -O3 fhss_jaguar1_fpv_V2.cpp -I../devourer/src -I ../devourer/exam
 
 Usage TX : sudo ./fhss_jaguar1_fpv_V2 tx [port_udp] [fichier_trace.jsonl] [power_index_0_63]
 Usage RX : sudo ./fhss_jaguar1_fpv_V2 rx [port_udp] [fichier_trace.jsonl] [pre_lead_us] [band_timeout_ms]
+
+gst-launch-1.0   videotestsrc is-live=true pattern=bar !   video/x-raw,format=I420,width=960,height=540,framerate=30/1 !   timeoverlay time-mode=buffer-count shaded-background=true font-desc="Sans 28" !   x265enc tune=zerolatency speed-preset=ultrafast bitrate=2200 key-int-max=15     option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:slices=2:vbv-maxrate=2200:vbv-bufsize=330" !   rtph265pay config-interval=1 mtu=1400 !   udpsink host=127.0.0.1 port=5000 sync=false async=false
+
+./fhss_jaguar1_fpv_V2 tx 5000 trace_tx.jsonl 44
+
 */
 #include <algorithm>
 #include <atomic>
