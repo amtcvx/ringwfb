@@ -17,20 +17,21 @@ index 46 ≈ 23 dBm
 
 
 gst-launch-1.0 \
-  videotestsrc is-live=true ! \
+  videotestsrc is-live=true pattern=ball motion=sweep ! \
   video/x-raw,format=I420,width=1280,height=720,framerate=30/1 ! \
-  clockoverlay shaded-background=true font-desc="Sans 24" ! \
+  timeoverlay time-mode=buffer-count shaded-background=true font-desc="Sans 28" ! \
   x265enc tune=zerolatency speed-preset=ultrafast bitrate=2600 key-int-max=15 \
     option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=2600:vbv-bufsize=390" ! \
   rtph265pay config-interval=1 mtu=1400 ! \
   udpsink host=127.0.0.1 port=5000 sync=false async=false
 
-gst-launch-1.0 \
+gst-launch-1.0 -v \
   udpsrc port=5001 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
   rtph265depay ! \
   h265parse ! \
   avdec_h265 ! \
-  autovideosink sync=false
+  videoconvert ! \
+  fpsdisplaysink video-sink="autovideosink sync=false" text-overlay=true sync=false
 
 */
 #include <atomic>
