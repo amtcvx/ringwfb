@@ -546,7 +546,7 @@ public:
                 if (slot == 0 || slot == 1 || slot == BAND_24G_COUNT || slot == (BAND_24G_COUNT + 1)) {
                     _engine.BuildCycleSequence(c_id, seq);
                     const uint8_t base_slot  = (slot <= 1) ? 0 : static_cast<uint8_t>(BAND_24G_COUNT);
-                    const uint8_t entry_slot = static_cast<uint8_t>(base_slot + 2);
+                    const uint8_t entry_slot = static_cast<uint8_t>(base_slot + (base_slot == 0 ? 3 : 2));
                     const auto &ch_first = CHANNEL_TABLE[seq[base_slot]];
                     const auto &ch_entry = CHANNEL_TABLE[seq[entry_slot]];
 
