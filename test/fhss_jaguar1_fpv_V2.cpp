@@ -492,18 +492,23 @@ public:
                     continue;
                 }
 
+                const int64_t eff_anchor = anchor_us + phase_trim;
+
                 if (_waiting_band_entry.load(std::memory_order_acquire)) {
                     const int64_t trap_elapsed = now_us - _band_trap_end_us.load(std::memory_order_acquire);
                     if (trap_elapsed < 120000) {
                         std::this_thread::sleep_for(std::chrono::microseconds(500));
                         continue;
                     }
+                    // Timeout : relâche le piège SANS écraser l'ancre temporelle
                     _waiting_band_entry.store(false, std::memory_order_release);
-                    _anchor_abs_slot.store(last_tuned_abs, std::memory_order_release);
-                    _anchor_time_us.store(now_us - slot_us, std::memory_order_release);
+                    const int64_t since_anchor = (now_us > eff_anchor) ? (now_us - eff_anchor) : 0;
+                    const uint64_t real_curr_slot = anchor_abs + static_cast<uint64_t>(since_anchor / slot_us);
+                    if (real_curr_slot > last_tuned_abs) {
+                        last_tuned_abs = real_curr_slot;
+                    }
                 }
 
-                const int64_t  eff_anchor = anchor_us + phase_trim;
                 const int64_t  elapsed_us = (now_us > eff_anchor) ? (now_us - eff_anchor) : 0;
                 uint64_t target_abs_slot  = anchor_abs + static_cast<uint64_t>(elapsed_us / slot_us);
 
