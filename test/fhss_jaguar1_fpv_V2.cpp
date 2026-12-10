@@ -492,7 +492,7 @@ public:
 
                 if (_waiting_band_entry.load(std::memory_order_acquire)) {
                     const int64_t trap_elapsed = now_us - _band_trap_end_us.load(std::memory_order_acquire);
-                    if (trap_elapsed < 120000) {
+                    if (trap_elapsed < 180000) { // Attend jusqu'à 180 ms les bascules TX lentes (~255 ms)
                         std::this_thread::sleep_for(std::chrono::microseconds(500));
                         continue;
                     }
