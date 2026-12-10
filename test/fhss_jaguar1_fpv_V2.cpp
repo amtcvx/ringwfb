@@ -346,7 +346,7 @@ public:
         uint32_t video_seq = 0;
         uint8_t  seq[TOTAL_CHANNELS];
         VideoAirFrame vframe{};
-        vframe.rtap.mcs_index = 4; // MCS 4 (16-QAM 3/4, STBC + SGI)
+        vframe.rtap.mcs_index = 3; // MCS 3 (16-QAM 1/2, STBC + SGI)	
 
         uint64_t rate_win_start_us = _log.NowUs();
         uint64_t rate_win_bytes = 0;
