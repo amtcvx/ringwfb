@@ -82,7 +82,6 @@ static constexpr ChannelEntry CHANNEL_TABLE[TOTAL_CHANNELS] = {
     {149, 5745, 1}, {153, 5765, 1}, {157, 5785, 1}, {161, 5805, 1},
     {165, 5825, 1}
 };
-
 class JsonTraceLogger {
 public:
     explicit JsonTraceLogger(const char *filepath) {
@@ -117,6 +116,7 @@ private:
     std::FILE *_fp = nullptr;
     std::mutex _mu;
 };
+
 static inline uint64_t rotl64(uint64_t x, int b) {
     return (x << b) | (x >> (64 - b));
 }
@@ -178,7 +178,6 @@ private:
     uint64_t _k0;
     uint64_t _k1;
 };
-
 #pragma pack(push, 1)
 struct RadiotapHtStbcSgi {
     uint8_t  it_version = 0;
@@ -300,7 +299,6 @@ public:
         }
         return true;
     }
-
     void RunTx(std::chrono::microseconds slot_duration, uint16_t udp_in_port) {
         if (!InitUdpBridge(true, udp_in_port)) return;
 
@@ -494,21 +492,36 @@ public:
 
                 if (_waiting_band_entry.load(std::memory_order_acquire)) {
                     const int64_t trap_elapsed = now_us - _band_trap_end_us.load(std::memory_order_acquire);
-                    // Attend jusqu'à 140 ms (la bascule TX la plus lente prend ~260 ms dont 203 ms déjà écoulés)
-                    if (trap_elapsed < 140000) {
+                    if (trap_elapsed < 120000) {
                         std::this_thread::sleep_for(std::chrono::microseconds(500));
                         continue;
                     }
-                    // Timeout : l'émetteur a déjà passé le slot d'entrée (slot 2 ou 15) il y a ~90-110 ms (4 à 5 slots).
-                    // On recale une NOUVELLE ancre propre sur le slot d'entrée sans utiliser l'ancienne ancre pré-bascule !
-                    _waiting_band_entry.store(false, std::memory_order_release);
-                    anchor_abs = last_tuned_abs;
-                    anchor_us  = now_us - (5 * slot_us);
-                    _anchor_abs_slot.store(anchor_abs, std::memory_order_release);
-                    _anchor_time_us.store(anchor_us, std::memory_order_release);
-                    _tsfl_phase_err_us.store(0, std::memory_order_release);
-                }
+                    const uint64_t catch_abs  = last_tuned_abs + 6;
+                    const uint64_t catch_cid  = (catch_abs / TOTAL_CHANNELS) + 1;
+                    const uint8_t  catch_slot = static_cast<uint8_t>(catch_abs % TOTAL_CHANNELS);
 
+                    _engine.BuildCycleSequence(catch_cid, seq);
+                    const auto &ch_catch = CHANNEL_TABLE[seq[catch_slot]];
+
+                    auto t0 = std::chrono::steady_clock::now();
+                    _radio.FastRetune(ch_catch.ieee_chan, true);
+                    auto retune_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t0).count();
+
+                    last_tuned_abs = catch_abs;
+                    const int64_t catch_now_us = static_cast<int64_t>(_log.NowUs());
+                    _band_trap_end_us.store(catch_now_us, std::memory_order_release);
+
+                    _log.WriteEvent(
+                        "{\"ts_us\":%llu,\"role\":\"rx\",\"event\":\"hop_band_trap\",\"cycle\":%llu,"
+                        "\"band\":\"%s\",\"slot\":%u,\"ch\":%u,\"freq_mhz\":%u,\"retune_us\":%lld}\n",
+                        static_cast<unsigned long long>(catch_now_us),
+                        static_cast<unsigned long long>(catch_cid),
+                        (ch_catch.band_id == 0) ? "2.4G" : "5.0G",
+                        catch_slot, ch_catch.ieee_chan, ch_catch.freq_mhz,
+                        static_cast<long long>(retune_us));
+                    continue;
+                }
                 const int64_t  eff_anchor = anchor_us + _tsfl_phase_err_us.load(std::memory_order_acquire);
                 const int64_t  elapsed_us = (now_us > eff_anchor) ? (now_us - eff_anchor) : 0;
                 uint64_t target_abs_slot  = anchor_abs + static_cast<uint64_t>(elapsed_us / slot_us);
