@@ -17,10 +17,10 @@ index 46 ≈ 23 dBm
 
 gst-launch-1.0 -v \
   videotestsrc is-live=true pattern=ball motion=sweep ! \
-  video/x-raw,format=I420,width=1280,height=720,framerate=30/1 ! \
+  video/x-raw,format=I420,width=960,height=540,framerate=30/1 ! \
   timeoverlay time-mode=buffer-count shaded-background=true font-desc="Sans 28" ! \
   x265enc tune=zerolatency speed-preset=ultrafast bitrate=2200 key-int-max=10 \
-    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=2200:vbv-bufsize=330" ! \
+    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:slices=4:intra-refresh=1:vbv-maxrate=2200:vbv-bufsize=330" ! \
   rtph265pay config-interval=1 mtu=1400 ! \
   udpsink host=127.0.0.1 port=5000 sync=false async=false
 
