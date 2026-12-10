@@ -3,9 +3,18 @@ g++ -std=c++20 -O3 fhss_jaguar1_fpv_V2.cpp -I../devourer/src -I ../devourer/exam
 
 sans ordre de démarrage
 
-./fhss_jaguar1_fpv_V2 tx 5000
-=> trace_tx.jsonl
-(./fhss_jaguar1_fpv_V2 tx /tmp/my_tx_run.jsonl)
+eFuse natif
+./fhss_jaguar1_fpv_V2 tx 5000 trace_tx.jsonl
+./fhss_jaguar1_fpv_V2 rx 5001 trace_rx.jsonl
+
+index 20 ≈ 10 dBm
+./fhss_jaguar1_fpv_V2 tx 5000 trace_tx.jsonl 20
+./fhss_jaguar1_fpv_V2 rx 5001 trace_rx.jsonl 20
+
+index 46 ≈ 23 dBm
+./fhss_jaguar1_fpv_V2 tx 5000 trace_tx.jsonl 46
+./fhss_jaguar1_fpv_V2 rx 5001 trace_rx.jsonl 46
+
 
 gst-launch-1.0 \
   videotestsrc is-live=true ! \
@@ -16,16 +25,13 @@ gst-launch-1.0 \
   rtph265pay config-interval=1 mtu=1400 ! \
   udpsink host=127.0.0.1 port=5000 sync=false async=false
 
-./fhss_jaguar1_fpv_V2 rx 5001
-=> trace_rx.jsonl
-(./fhss_jaguar1_fpv_V2 rx /tmp/my_rx_run.jsonl)
-
 gst-launch-1.0 \
   udpsrc port=5001 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
   rtph265depay ! \
   h265parse ! \
   avdec_h265 ! \
   autovideosink sync=false
+
 */
 #include <atomic>
 #include <chrono>
@@ -847,16 +853,23 @@ static void usb_event_loop(libusb_context *ctx) {
         libusb_handle_events_timeout_completed(ctx, &tv, nullptr);
     }
 }
-
 int main(int argc, char **argv) {
     if (argc < 2 || (std::strcmp(argv[1], "tx") != 0 && std::strcmp(argv[1], "rx") != 0)) {
-        std::fprintf(stderr, "Usage: %s <tx|rx> [port_udp] [fichier_trace.jsonl]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <tx|rx> [port_udp] [fichier_trace.jsonl] [power_index_0_63]\n", argv[0]);
         return 1;
     }
 
     const bool is_tx = (std::strcmp(argv[1], "tx") == 0);
     const uint16_t udp_port = (argc >= 3) ? static_cast<uint16_t>(std::atoi(argv[2])) : (is_tx ? 5000 : 5001);
     const char *json_path = (argc >= 4) ? argv[3] : (is_tx ? "trace_tx.jsonl" : "trace_rx.jsonl");
+
+    std::optional<int> cmd_power_idx;
+    if (argc >= 5) {
+        int val = std::atoi(argv[4]);
+        if (val < 0) val = 0;
+        if (val > 63) val = 63;
+        cmd_power_idx = val;
+    }
 
     constexpr uint16_t TARGET_VID = 0x0b05; // ASUS USB-AC56 (RTL8812AU / Jaguar1)
     constexpr uint16_t TARGET_PID = 0x17d2;
@@ -897,9 +910,14 @@ int main(int argc, char **argv) {
     cfg.tx.retry_limit             = 0;
     cfg.tuning.disable_cca         = is_tx;
     cfg.tuning.disable_iqk         = true;
-    cfg.tuning.txpwr_by_rate       = true;
-    cfg.tuning.regulation          = devourer::Regulation::ETSI;
     cfg.tuning.teardown_power_down = true;
+
+    if (cmd_power_idx.has_value()) {
+        cfg.tx.power_index       = *cmd_power_idx;
+        cfg.tuning.txpwr_by_rate = false;
+    } else {
+        cfg.tuning.txpwr_by_rate = true; // Tables eFuse natives sans limite réglementaire
+    }
 
     WiFiDriver wifi_driver{logger};
     auto owned_device = wifi_driver.CreateRadio(handle, nullptr, usb_lock, cfg);
@@ -932,8 +950,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    std::printf("[INFO] Mode %s actif (0b05:17d2, UDP %u) -> traces JSON dans '%s'\n",
-                is_tx ? "TX" : "RX", udp_port, json_path);
+    if (cmd_power_idx.has_value()) {
+        std::printf("[INFO] Mode %s actif (0b05:17d2, UDP %u, power_index=%d) -> '%s'\n",
+                    is_tx ? "TX" : "RX", udp_port, *cmd_power_idx, json_path);
+    } else {
+        std::printf("[INFO] Mode %s actif (0b05:17d2, UDP %u, power=eFuse_native) -> '%s'\n",
+                    is_tx ? "TX" : "RX", udp_port, json_path);
+    }
 
     if (is_tx) {
         xcvr.RunTx(std::chrono::milliseconds(20), udp_port);
