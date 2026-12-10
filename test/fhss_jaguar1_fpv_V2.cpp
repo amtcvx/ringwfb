@@ -474,8 +474,8 @@ public:
 
         while (!_stop.load(std::memory_order_acquire)) {
             if (_locked.load(std::memory_order_acquire)) {
-                const uint64_t anchor_abs  = _anchor_abs_slot.load(std::memory_order_acquire);
-                const int64_t  anchor_us   = _anchor_time_us.load(std::memory_order_acquire);
+                uint64_t anchor_abs  = _anchor_abs_slot.load(std::memory_order_acquire);
+                int64_t  anchor_us   = _anchor_time_us.load(std::memory_order_acquire);
                 const int64_t  last_hb_us  = _last_real_hb_us.load(std::memory_order_acquire);
                 const int64_t  phase_trim  = _tsfl_phase_err_us.load(std::memory_order_acquire);
                 const int64_t  now_us      = static_cast<int64_t>(_log.NowUs());
@@ -492,23 +492,24 @@ public:
                     continue;
                 }
 
-                const int64_t eff_anchor = anchor_us + phase_trim;
-
                 if (_waiting_band_entry.load(std::memory_order_acquire)) {
                     const int64_t trap_elapsed = now_us - _band_trap_end_us.load(std::memory_order_acquire);
-                    if (trap_elapsed < 120000) {
+                    // Attend jusqu'à 140 ms (la bascule TX la plus lente prend ~260 ms dont 203 ms déjà écoulés)
+                    if (trap_elapsed < 140000) {
                         std::this_thread::sleep_for(std::chrono::microseconds(500));
                         continue;
                     }
-                    // Timeout : relâche le piège SANS écraser l'ancre temporelle
+                    // Timeout : l'émetteur a déjà passé le slot d'entrée (slot 2 ou 15) il y a ~90-110 ms (4 à 5 slots).
+                    // On recale une NOUVELLE ancre propre sur le slot d'entrée sans utiliser l'ancienne ancre pré-bascule !
                     _waiting_band_entry.store(false, std::memory_order_release);
-                    const int64_t since_anchor = (now_us > eff_anchor) ? (now_us - eff_anchor) : 0;
-                    const uint64_t real_curr_slot = anchor_abs + static_cast<uint64_t>(since_anchor / slot_us);
-                    if (real_curr_slot > last_tuned_abs) {
-                        last_tuned_abs = real_curr_slot;
-                    }
+                    anchor_abs = last_tuned_abs;
+                    anchor_us  = now_us - (5 * slot_us);
+                    _anchor_abs_slot.store(anchor_abs, std::memory_order_release);
+                    _anchor_time_us.store(anchor_us, std::memory_order_release);
+                    _tsfl_phase_err_us.store(0, std::memory_order_release);
                 }
 
+                const int64_t  eff_anchor = anchor_us + _tsfl_phase_err_us.load(std::memory_order_acquire);
                 const int64_t  elapsed_us = (now_us > eff_anchor) ? (now_us - eff_anchor) : 0;
                 uint64_t target_abs_slot  = anchor_abs + static_cast<uint64_t>(elapsed_us / slot_us);
 
@@ -743,10 +744,8 @@ private:
         if (!_tsfl_ref_valid.exchange(true, std::memory_order_acq_rel) || was_trapped) {
             _ref_tsfl.store(hw_tsfl, std::memory_order_release);
             _ref_abs_slot.store(rx_abs_slot, std::memory_order_release);
-            if (!was_locked) {
-                filtered_err_us = 0;
-                _tsfl_phase_err_us.store(0, std::memory_order_release);
-            }
+            filtered_err_us = 0;
+            _tsfl_phase_err_us.store(0, std::memory_order_release);
         } else if (!is_band_transition_slot) {
             const uint32_t dt_tsfl_u32 = hw_tsfl - _ref_tsfl.load(std::memory_order_acquire);
             const uint64_t d_slots     = rx_abs_slot - _ref_abs_slot.load(std::memory_order_acquire);
