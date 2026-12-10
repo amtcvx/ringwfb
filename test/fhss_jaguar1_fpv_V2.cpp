@@ -3,7 +3,9 @@ g++ -std=c++20 -O3 fhss_jaguar1_fpv_V2.cpp -I../devourer/src -I ../devourer/exam
 
 sans ordre de démarrage
 
-./fhss_jaguar1_fpv_V2 tx 5000 /tmp/test_tx_v2.jsonl
+./fhss_jaguar1_fpv_V2 tx 5000
+=> trace_tx.jsonl
+(./fhss_jaguar1_fpv_V2 tx /tmp/my_tx_run.jsonl)
 
 gst-launch-1.0 \
   videotestsrc is-live=true ! \
@@ -13,8 +15,9 @@ gst-launch-1.0 \
   rtph265pay config-interval=1 mtu=1400 ! \
   udpsink host=127.0.0.1 port=5000 sync=false async=false
 
-
-./fhss_jaguar1_fpv_V2 rx 5001 /tmp/test_rx_v2.jsonl
+./fhss_jaguar1_fpv_V2 rx 5001
+=> trace_rx.jsonl
+(./fhss_jaguar1_fpv_V2 rx /tmp/my_rx_run.jsonl)
 
 gst-launch-1.0 \
   udpsrc port=5001 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
@@ -79,6 +82,7 @@ static constexpr ChannelEntry CHANNEL_TABLE[TOTAL_CHANNELS] = {
     {149, 5745, 1}, {153, 5765, 1}, {157, 5785, 1}, {161, 5805, 1},
     {165, 5825, 1}
 };
+
 class JsonTraceLogger {
 public:
     explicit JsonTraceLogger(const char *filepath) {
@@ -113,7 +117,6 @@ private:
     std::FILE *_fp = nullptr;
     std::mutex _mu;
 };
-
 static inline uint64_t rotl64(uint64_t x, int b) {
     return (x << b) | (x >> (64 - b));
 }
@@ -155,14 +158,12 @@ public:
         for (uint8_t i = 0; i < BAND_24G_COUNT; ++i) idx_24g[i] = i;
         for (uint8_t i = 0; i < BAND_5G_COUNT; ++i)  idx_5g[i]  = static_cast<uint8_t>(BAND_24G_COUNT + i);
 
-        // Mélange strict des 13 premiers slots (Bande 0 : 2,4 GHz)
         for (int i = static_cast<int>(BAND_24G_COUNT) - 1; i > 0; --i) {
             uint64_t rnd = siphash24(_k0, _k1, cycle_id, 0, static_cast<uint64_t>(i));
             int j = static_cast<int>(rnd % static_cast<uint64_t>(i + 1));
             std::swap(idx_24g[i], idx_24g[j]);
         }
 
-        // Mélange strict des 25 slots suivants (Bande 1 : 5 GHz)
         for (int i = static_cast<int>(BAND_5G_COUNT) - 1; i > 0; --i) {
             uint64_t rnd = siphash24(_k0, _k1, cycle_id, 1, static_cast<uint64_t>(i));
             int j = static_cast<int>(rnd % static_cast<uint64_t>(i + 1));
@@ -177,6 +178,7 @@ private:
     uint64_t _k0;
     uint64_t _k1;
 };
+
 #pragma pack(push, 1)
 struct RadiotapHtStbcSgi {
     uint8_t  it_version = 0;
@@ -226,11 +228,10 @@ struct VideoAirFrame {
 };
 #pragma pack(pop)
 
-// Détecte si un datagramme RTP contient une trame clé H.265 (IDR) ou des en-têtes (VPS/SPS/PPS)
 static bool IsH265KeyOrHeaderPacket(const uint8_t *rtp_pkt, size_t len) {
     if (len < 14) return false;
     size_t offset = 12 + (rtp_pkt[0] & 0x0F) * 4;
-    if (rtp_pkt[0] & 0x10) { // Bit X (Extension RTP)
+    if (rtp_pkt[0] & 0x10) {
         if (len < offset + 4) return false;
         uint16_t ext_len = (static_cast<uint16_t>(rtp_pkt[offset + 2]) << 8) | rtp_pkt[offset + 3];
         offset += 4 + ext_len * 4;
@@ -238,7 +239,7 @@ static bool IsH265KeyOrHeaderPacket(const uint8_t *rtp_pkt, size_t len) {
     if (len < offset + 2) return false;
 
     uint8_t nal_type = (rtp_pkt[offset] >> 1) & 0x3F;
-    if (nal_type == 49) { // Fragmentation Unit (FU)
+    if (nal_type == 49) {
         if (len < offset + 3) return false;
         nal_type = rtp_pkt[offset + 2] & 0x3F;
     }
@@ -299,6 +300,7 @@ public:
         }
         return true;
     }
+
     void RunTx(std::chrono::microseconds slot_duration, uint16_t udp_in_port) {
         if (!InitUdpBridge(true, udp_in_port)) return;
 
@@ -366,7 +368,6 @@ public:
                 auto retune_us = std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - t0).count();
 
-                // Recale la grille temporelle de 20 ms juste après les 2 slots matériels lents (0,1 et 13,14)
                 if (is_slow_slot) {
                     band_epoch = std::chrono::steady_clock::now();
                     band_slot_offset = 0;
@@ -492,8 +493,14 @@ public:
                 }
 
                 if (_waiting_band_entry.load(std::memory_order_acquire)) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(500));
-                    continue;
+                    const int64_t trap_elapsed = now_us - _band_trap_end_us.load(std::memory_order_acquire);
+                    if (trap_elapsed < 120000) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(500));
+                        continue;
+                    }
+                    _waiting_band_entry.store(false, std::memory_order_release);
+                    _anchor_abs_slot.store(last_tuned_abs, std::memory_order_release);
+                    _anchor_time_us.store(now_us - slot_us, std::memory_order_release);
                 }
 
                 const int64_t  eff_anchor = anchor_us + phase_trim;
@@ -516,9 +523,7 @@ public:
                     const auto &ch_entry = CHANNEL_TABLE[seq[entry_slot]];
 
                     auto t0 = std::chrono::steady_clock::now();
-                    // 1er saut : bascule physique de bande (~161 ms)
                     _radio.FastRetune(ch_first.ieee_chan, true);
-                    // 2e saut vers un canal DIFFERENT : purge la calibration VCO (~42 ms) avant l'arrivée du TX
                     _radio.FastRetune(ch_entry.ieee_chan, true);
                     auto retune_us = std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - t0).count();
@@ -526,13 +531,15 @@ public:
                     const uint64_t entry_abs_slot = (c_id - 1) * TOTAL_CHANNELS + entry_slot;
                     last_tuned_abs = entry_abs_slot;
 
-                    _last_real_hb_us.store(static_cast<int64_t>(_log.NowUs()), std::memory_order_release);
+                    const int64_t trap_done_us = static_cast<int64_t>(_log.NowUs());
+                    _last_real_hb_us.store(trap_done_us, std::memory_order_release);
+                    _band_trap_end_us.store(trap_done_us, std::memory_order_release);
                     _waiting_band_entry.store(true, std::memory_order_release);
 
                     _log.WriteEvent(
                         "{\"ts_us\":%llu,\"role\":\"rx\",\"event\":\"hop_band_trap\",\"cycle\":%llu,"
                         "\"band\":\"%s\",\"slot\":%u,\"ch\":%u,\"freq_mhz\":%u,\"retune_us\":%lld}\n",
-                        static_cast<unsigned long long>(_log.NowUs()),
+                        static_cast<unsigned long long>(trap_done_us),
                         static_cast<unsigned long long>(c_id),
                         (ch_entry.band_id == 0) ? "2.4G" : "5.0G",
                         entry_slot, ch_entry.ieee_chan, ch_entry.freq_mhz,
@@ -713,7 +720,6 @@ private:
             (hb.slot_idx == 0 || hb.slot_idx == 1 ||
              hb.slot_idx == BAND_24G_COUNT || hb.slot_idx == BAND_24G_COUNT + 1);
 
-        // Ignore tout Heartbeat tardif sur les slots lents (0, 1, 13, 14) si déjà verrouillé
         const bool was_locked = _locked.load(std::memory_order_acquire);
         if (was_locked && is_band_transition_slot) {
             return;
@@ -743,7 +749,7 @@ private:
 
             raw_err_us = static_cast<int64_t>(dt_tsfl_u32) - expected_dt;
 
-            if (raw_err_us > -slot_us / 2 && raw_err_us < slot_us / 2) {
+            if (raw_err_us > -3500 && raw_err_us < 3500) {
                 filtered_err_us = (3 * filtered_err_us + raw_err_us) / 4;
                 _tsfl_phase_err_us.store(filtered_err_us, std::memory_order_release);
             }
@@ -796,6 +802,7 @@ private:
     std::atomic<bool>     _stop{false};
     std::atomic<bool>     _locked{false};
     std::atomic<bool>     _waiting_band_entry{false};
+    std::atomic<int64_t>  _band_trap_end_us{0};
     std::atomic<bool>     _tsfl_ref_valid{false};
     std::atomic<uint32_t> _ref_tsfl{0};
     std::atomic<uint64_t> _ref_abs_slot{0};
