@@ -1,19 +1,14 @@
 /*
 g++ -std=c++20 -O3 fhss_jaguar1_fpv_V2.cpp -I../devourer/src -I ../devourer/examples/common ../devourer/build/libdevourer.a $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_jaguar1_fpv_V2
 
-sans ordre de démarrage
+Usage TX : sudo ./fhss_jaguar1_fpv_V2 tx [port_udp] [fichier_trace.jsonl] [power_index_0_63]
+Usage RX : sudo ./fhss_jaguar1_fpv_V2 rx [port_udp] [fichier_trace.jsonl] [pre_lead_us] [band_timeout_ms]
 
-eFuse natif
-./fhss_jaguar1_fpv_V2 tx 5000 trace_tx.jsonl
-./fhss_jaguar1_fpv_V2 rx 5001 trace_rx.jsonl
+sudo ./fhss_jaguar1_fpv_V2 tx 5000 trace_tx.jsonl 44
 
-index 20 ≈ 10 dBm
-./fhss_jaguar1_fpv_V2 tx 5000 trace_tx.jsonl 20
-./fhss_jaguar1_fpv_V2 rx 5001 trace_rx.jsonl 20
+sudo ./fhss_jaguar1_fpv_V2 rx 5001 trace_rx.jsonl 4500 110
 
-index 46 ≈ 23 dBm
-./fhss_jaguar1_fpv_V2 tx 5000 trace_tx.jsonl 46
-./fhss_jaguar1_fpv_V2 rx 5001 trace_rx.jsonl 46
+
 
 gst-launch-1.0 -v \
   videotestsrc is-live=true pattern=ball motion=sweep ! \
@@ -32,6 +27,7 @@ gst-launch-1.0 -v \
   fpsdisplaysink video-sink="xvimagesink sync=false" text-overlay=false sync=false
 
 */
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -42,6 +38,8 @@ gst-launch-1.0 -v \
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -192,7 +190,7 @@ struct RadiotapHtStbcSgi {
     uint32_t it_present = (1U << 19); // IEEE80211_RADIOTAP_MCS
     uint8_t  mcs_known  = 0x01 | 0x02 | 0x04 | 0x20; // BW | MCS | GI | STBC
     uint8_t  mcs_flags  = 0x04 | 0x20;              // 20 MHz | Short GI | STBC 1-stream
-    uint8_t  mcs_index  = 1;                        // MCS 1 pour Heartbeat, MCS 4 pour Vidéo
+    uint8_t  mcs_index  = 1;                        // MCS 1 pour Heartbeat, MCS 3 pour Vidéo
 };
 
 struct HeartbeatPayload {
@@ -351,7 +349,7 @@ public:
         uint32_t video_seq = 0;
         uint8_t  seq[TOTAL_CHANNELS];
         VideoAirFrame vframe{};
-        vframe.rtap.mcs_index = 3; // MCS 3 (16-QAM 1/2, STBC + SGI)	
+        vframe.rtap.mcs_index = 3; // MCS 3 (16-QAM 1/2, STBC + SGI)
 
         uint64_t rate_win_start_us = _log.NowUs();
         uint64_t rate_win_bytes = 0;
@@ -454,12 +452,12 @@ public:
 
         if (udp_reader.joinable()) udp_reader.join();
     }
-    void RunRx(std::chrono::microseconds tx_slot_duration, uint16_t udp_out_port) {
+    void RunRx(std::chrono::microseconds tx_slot_duration, uint16_t udp_out_port,
+               int64_t pre_arrival_lead_us = 4500, int64_t band_trap_timeout_us = 180000) {
         if (!InitUdpBridge(false, udp_out_port)) return;
 
         const int64_t slot_us    = tx_slot_duration.count();
         const auto    hunt_dwell = tx_slot_duration / 2;
-        constexpr int64_t PRE_ARRIVAL_LEAD_US = 4500;
 
         _slot_duration_us.store(slot_us, std::memory_order_release);
 
@@ -498,11 +496,10 @@ public:
 
                 if (_waiting_band_entry.load(std::memory_order_acquire)) {
                     const int64_t trap_elapsed = now_us - _band_trap_end_us.load(std::memory_order_acquire);
-                    if (trap_elapsed < 180000) { // Attend jusqu'à 180 ms les bascules TX lentes (~255 ms)
+                    if (trap_elapsed < band_trap_timeout_us) {
                         std::this_thread::sleep_for(std::chrono::microseconds(500));
                         continue;
                     }
-                    // Saut de +10 slots (200 ms) pour se placer devant l'émetteur même en cas de retard USB
                     const uint64_t catch_abs  = last_tuned_abs + ((last_tuned_abs % TOTAL_CHANNELS) < BAND_24G_COUNT ? 8 : 10);
                     const uint64_t catch_cid  = (catch_abs / TOTAL_CHANNELS) + 1;
                     const uint8_t  catch_slot = static_cast<uint8_t>(catch_abs % TOTAL_CHANNELS);
@@ -542,11 +539,10 @@ public:
                 const uint64_t c_id = (target_abs_slot / TOTAL_CHANNELS) + 1;
                 const uint8_t  slot = static_cast<uint8_t>(target_abs_slot % TOTAL_CHANNELS);
 
-                // Déclenche le piège même si le RX arrive en retard sur le slot 1 ou le slot 14
                 if (slot == 0 || slot == 1 || slot == BAND_24G_COUNT || slot == (BAND_24G_COUNT + 1)) {
                     _engine.BuildCycleSequence(c_id, seq);
                     const uint8_t base_slot  = (slot <= 1) ? 0 : static_cast<uint8_t>(BAND_24G_COUNT);
-                    const uint8_t entry_slot = static_cast<uint8_t>(base_slot + (base_slot == 0 ? 3 : 2));
+                    const uint8_t entry_slot = static_cast<uint8_t>(base_slot + 2);
                     const auto &ch_first = CHANNEL_TABLE[seq[base_slot]];
                     const auto &ch_entry = CHANNEL_TABLE[seq[entry_slot]];
 
@@ -577,7 +573,7 @@ public:
 
                 const int64_t target_hb_arrival_us = eff_anchor +
                     static_cast<int64_t>((target_abs_slot - anchor_abs) * slot_us);
-                const int64_t wake_us = target_hb_arrival_us - PRE_ARRIVAL_LEAD_US;
+                const int64_t wake_us = target_hb_arrival_us - pre_arrival_lead_us;
                 const int64_t sleep_us = wake_us - static_cast<int64_t>(_log.NowUs());
 
                 if (sleep_us > 250) {
@@ -655,7 +651,6 @@ public:
         _stop.store(true, std::memory_order_release);
         _radio.StopRxLoop();
     }
-
 private:
     void OnRxPacket(const Packet &pkt) {
         if (pkt.RxAtrib.crc_err || pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX) {
@@ -852,9 +847,11 @@ static void usb_event_loop(libusb_context *ctx) {
         libusb_handle_events_timeout_completed(ctx, &tv, nullptr);
     }
 }
+
 int main(int argc, char **argv) {
     if (argc < 2 || (std::strcmp(argv[1], "tx") != 0 && std::strcmp(argv[1], "rx") != 0)) {
-        std::fprintf(stderr, "Usage: %s <tx|rx> [port_udp] [fichier_trace.jsonl] [power_index_0_63]\n", argv[0]);
+        std::fprintf(stderr, "Usage TX: %s tx [port_udp] [fichier_trace.jsonl] [power_index_0_63]\n", argv[0]);
+        std::fprintf(stderr, "Usage RX: %s rx [port_udp] [fichier_trace.jsonl] [pre_lead_us] [band_timeout_ms]\n", argv[0]);
         return 1;
     }
 
@@ -863,11 +860,17 @@ int main(int argc, char **argv) {
     const char *json_path = (argc >= 4) ? argv[3] : (is_tx ? "trace_tx.jsonl" : "trace_rx.jsonl");
 
     std::optional<int> cmd_power_idx;
-    if (argc >= 5) {
+    int64_t rx_pre_lead_us = 4500;
+    int64_t rx_band_timeout_us = 180000;
+
+    if (is_tx && argc >= 5) {
         int val = std::atoi(argv[4]);
         if (val < 0) val = 0;
         if (val > 63) val = 63;
         cmd_power_idx = val;
+    } else if (!is_tx) {
+        if (argc >= 5) rx_pre_lead_us = std::max<int64_t>(1000, std::atoi(argv[4]));
+        if (argc >= 6) rx_band_timeout_us = std::max<int64_t>(50, std::atoi(argv[5])) * 1000LL;
     }
 
     constexpr uint16_t TARGET_VID = 0x0b05; // ASUS USB-AC56 (RTL8812AU / Jaguar1)
@@ -949,18 +952,15 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (cmd_power_idx.has_value()) {
-        std::printf("[INFO] Mode %s actif (0b05:17d2, UDP %u, power_index=%d) -> '%s'\n",
-                    is_tx ? "TX" : "RX", udp_port, *cmd_power_idx, json_path);
-    } else {
-        std::printf("[INFO] Mode %s actif (0b05:17d2, UDP %u, power=eFuse_native) -> '%s'\n",
-                    is_tx ? "TX" : "RX", udp_port, json_path);
-    }
-
     if (is_tx) {
+        std::printf("[INFO] Mode TX actif (0b05:17d2, UDP %u, power=%s) -> '%s'\n",
+                    udp_port, cmd_power_idx ? std::to_string(*cmd_power_idx).c_str() : "eFuse", json_path);
         xcvr.RunTx(std::chrono::milliseconds(20), udp_port);
     } else {
-        xcvr.RunRx(std::chrono::milliseconds(20), udp_port);
+        std::printf("[INFO] Mode RX actif (0b05:17d2, UDP %u, lead=%lldus, timeout=%lldms) -> '%s'\n",
+                    udp_port, static_cast<long long>(rx_pre_lead_us),
+                    static_cast<long long>(rx_band_timeout_us / 1000), json_path);
+        xcvr.RunRx(std::chrono::milliseconds(20), udp_port, rx_pre_lead_us, rx_band_timeout_us);
     }
 
     g_devourer_should_stop = true;
