@@ -3,27 +3,6 @@ g++ -std=c++20 -O3 fhss_jaguar1_fpv_V2.cpp -I../devourer/src -I ../devourer/exam
 
 Usage TX : sudo ./fhss_jaguar1_fpv_V2 tx [port_udp] [fichier_trace.jsonl] [power_index_0_63]
 Usage RX : sudo ./fhss_jaguar1_fpv_V2 rx [port_udp] [fichier_trace.jsonl] [pre_lead_us] [band_timeout_ms]
-
-sudo ./fhss_jaguar1_fpv_V2 tx 5000 trace_tx.jsonl 44
-
-./fhss_jaguar1_fpv_V2 rx 5001 trace_rx.jsonl 4500 180
-
-gst-launch-1.0 \
-  videotestsrc is-live=true pattern=bar ! \
-  video/x-raw,format=I420,width=960,height=540,framerate=30/1 ! \
-  timeoverlay time-mode=buffer-count shaded-background=true font-desc="Sans 28" ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2200 key-int-max=15 \
-    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:slices=2:vbv-maxrate=2200:vbv-bufsize=330" ! \
-  rtph265pay config-interval=1 mtu=1400 ! \
-  udpsink host=127.0.0.1 port=5000 sync=false async=false
-
-gst-launch-1.0 \
-  udpsrc port=5001 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
-  rtph265depay ! \
-  h265parse ! \
-  avdec_h265 max-threads=4 ! \
-  fpsdisplaysink video-sink="xvimagesink sync=false" text-overlay=false sync=false
-
 */
 #include <algorithm>
 #include <atomic>
@@ -686,23 +665,69 @@ private:
                 _rx_win_bytes.fetch_add(vhdr.payload_len, std::memory_order_relaxed);
 
                 uint32_t prev_seq = _last_vid_seq.exchange(vhdr.video_seq, std::memory_order_relaxed);
+                bool seq_gap = false;
                 if (prev_seq != 0 && vhdr.video_seq > prev_seq + 1) {
                     const uint64_t gap = vhdr.video_seq - prev_seq - 1;
                     _rx_lost_pkts.fetch_add(gap, std::memory_order_relaxed);
                     _rx_win_lost.fetch_add(gap, std::memory_order_relaxed);
+                    seq_gap = true;
+                }
+
+                if (vhdr.payload_len >= 12) {
+                    const bool rtp_marker = (rtp_ptr[1] & 0x80) != 0;
+                    const uint32_t rtp_ts = (static_cast<uint32_t>(rtp_ptr[4]) << 24) |
+                                            (static_cast<uint32_t>(rtp_ptr[5]) << 16) |
+                                            (static_cast<uint32_t>(rtp_ptr[6]) << 8)  |
+                                             static_cast<uint32_t>(rtp_ptr[7]);
+
+                    if (!_has_active_frame) {
+                        _cur_rtp_ts = rtp_ts;
+                        _cur_frame_corrupt = seq_gap;
+                        _has_active_frame = true;
+                    } else if (rtp_ts != _cur_rtp_ts) {
+                        _rx_bad_frames.fetch_add(1, std::memory_order_relaxed);
+                        _rx_win_bad_frames.fetch_add(1, std::memory_order_relaxed);
+                        _cur_rtp_ts = rtp_ts;
+                        _cur_frame_corrupt = seq_gap;
+                    } else if (seq_gap) {
+                        _cur_frame_corrupt = true;
+                    }
+
+                    if (rtp_marker) {
+                        if (!_cur_frame_corrupt) {
+                            _rx_good_frames.fetch_add(1, std::memory_order_relaxed);
+                            _rx_win_good_frames.fetch_add(1, std::memory_order_relaxed);
+                            if (_last_good_frame_us != 0 && now_us > _last_good_frame_us) {
+                                const uint64_t frame_gap_us = now_us - _last_good_frame_us;
+                                uint64_t prev_max = _rx_win_max_gap_us.load(std::memory_order_relaxed);
+                                if (frame_gap_us > prev_max) {
+                                    _rx_win_max_gap_us.store(frame_gap_us, std::memory_order_relaxed);
+                                }
+                            }
+                            _last_good_frame_us = now_us;
+                        } else {
+                            _rx_bad_frames.fetch_add(1, std::memory_order_relaxed);
+                            _rx_win_bad_frames.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        _has_active_frame = false;
+                    }
                 }
 
                 uint64_t win_start = _rx_win_start_us.load(std::memory_order_relaxed);
                 if (win_start == 0) {
                     _rx_win_start_us.store(now_us, std::memory_order_relaxed);
                 } else if (now_us - win_start >= 500000) {
-                    const uint64_t bytes    = _rx_win_bytes.exchange(0, std::memory_order_relaxed);
-                    const uint64_t win_pkts = _rx_win_pkts.exchange(0, std::memory_order_relaxed);
-                    const uint64_t win_lost = _rx_win_lost.exchange(0, std::memory_order_relaxed);
+                    const uint64_t dt_win_us   = now_us - win_start;
+                    const uint64_t bytes       = _rx_win_bytes.exchange(0, std::memory_order_relaxed);
+                    const uint64_t win_pkts    = _rx_win_pkts.exchange(0, std::memory_order_relaxed);
+                    const uint64_t win_lost    = _rx_win_lost.exchange(0, std::memory_order_relaxed);
+                    const uint64_t win_good_f  = _rx_win_good_frames.exchange(0, std::memory_order_relaxed);
+                    const uint64_t win_bad_f   = _rx_win_bad_frames.exchange(0, std::memory_order_relaxed);
+                    const uint64_t max_gap_us  = _rx_win_max_gap_us.exchange(0, std::memory_order_relaxed);
                     _rx_win_start_us.store(now_us, std::memory_order_relaxed);
 
                     const double rx_rate_kbps =
-                        (static_cast<double>(bytes) * 8000.0) / static_cast<double>(now_us - win_start);
+                        (static_cast<double>(bytes) * 8000.0) / static_cast<double>(dt_win_us);
 
                     const uint64_t lost     = _rx_lost_pkts.load(std::memory_order_relaxed);
                     const uint64_t expected = total_v + lost;
@@ -715,21 +740,32 @@ private:
                         ? (100.0 * static_cast<double>(win_lost) / static_cast<double>(win_expected))
                         : 0.0;
 
+                    const uint64_t tot_good_f = _rx_good_frames.load(std::memory_order_relaxed);
+                    const uint64_t tot_bad_f  = _rx_bad_frames.load(std::memory_order_relaxed);
+                    const double real_fps     = (static_cast<double>(win_good_f) * 1000000.0) / static_cast<double>(dt_win_us);
+                    const double max_gap_ms   = static_cast<double>(max_gap_us) / 1000.0;
+
                     _log.WriteEvent(
                         "{\"ts_us\":%llu,\"role\":\"rx\",\"event\":\"vid_rx\",\"total_pkts\":%llu,"
                         "\"lost_pkts\":%llu,\"loss_pct\":%.2f,\"win_loss_pct\":%.2f,"
-                        "\"rx_rate_kbps\":%.1f,\"last_seq\":%u,\"rssi_a\":%u,\"snr_a\":%d}\n",
+                        "\"rx_rate_kbps\":%.1f,\"good_frames\":%llu,\"bad_frames\":%llu,"
+                        "\"win_good_f\":%llu,\"win_bad_f\":%llu,\"real_fps\":%.1f,\"max_gap_ms\":%.1f,"
+                        "\"last_seq\":%u,\"rssi_a\":%u,\"snr_a\":%d}\n",
                         static_cast<unsigned long long>(now_us),
                         static_cast<unsigned long long>(total_v),
                         static_cast<unsigned long long>(lost),
                         loss_pct, win_loss_pct, rx_rate_kbps,
+                        static_cast<unsigned long long>(tot_good_f),
+                        static_cast<unsigned long long>(tot_bad_f),
+                        static_cast<unsigned long long>(win_good_f),
+                        static_cast<unsigned long long>(win_bad_f),
+                        real_fps, max_gap_ms,
                         vhdr.video_seq,
                         pkt.RxAtrib.rssi[0], pkt.RxAtrib.snr[0]);
                 }
             }
             return;
         }
-
         if (magic != 0x4A473148 || mpdu_len < MAC_HDR_LEN + sizeof(HeartbeatPayload)) {
             return;
         }
@@ -819,6 +855,17 @@ private:
     std::atomic<uint64_t> _rx_win_bytes{0};
     std::atomic<uint64_t> _rx_win_start_us{0};
     std::atomic<uint32_t> _last_vid_seq{0};
+
+    bool     _has_active_frame{false};
+    bool     _cur_frame_corrupt{false};
+    uint32_t _cur_rtp_ts{0};
+    uint64_t _last_good_frame_us{0};
+    std::atomic<uint64_t> _rx_good_frames{0};
+    std::atomic<uint64_t> _rx_bad_frames{0};
+    std::atomic<uint64_t> _rx_win_good_frames{0};
+    std::atomic<uint64_t> _rx_win_bad_frames{0};
+    std::atomic<uint64_t> _rx_win_max_gap_us{0};
+
     std::atomic<bool>     _stop{false};
     std::atomic<bool>     _locked{false};
     std::atomic<bool>     _waiting_band_entry{false};
