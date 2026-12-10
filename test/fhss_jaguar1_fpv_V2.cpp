@@ -497,7 +497,7 @@ public:
                         continue;
                     }
                     // Saut de +10 slots (200 ms) pour se placer devant l'émetteur même en cas de retard USB
-                    const uint64_t catch_abs  = last_tuned_abs + 10;
+                    const uint64_t catch_abs  = last_tuned_abs + ((last_tuned_abs % TOTAL_CHANNELS) < BAND_24G_COUNT ? 8 : 10);
                     const uint64_t catch_cid  = (catch_abs / TOTAL_CHANNELS) + 1;
                     const uint8_t  catch_slot = static_cast<uint8_t>(catch_abs % TOTAL_CHANNELS);
 
