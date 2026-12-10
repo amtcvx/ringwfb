@@ -16,9 +16,17 @@ gst-launch-1.0 -v \
 
 ./fhss_jaguar1_fpv_fec_V2 tx 5000 trace_tx.jsonl 44
 
-gst-launch-1.0   udpsrc port=5001 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" !   rtph265depay !   h265parse !   avdec_h265 max-threads=4 !   fpsdisplaysink video-sink="xvimagesink sync=false" text-overlay=false sync=false
 
-./fhss_jaguar1_fpv_fec__V2 rx 5001 trace_rx.jsonl 4500 180
+gst-launch-1.0 -v \
+  udpsrc port=5001 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H265,payload=96" ! \
+  rtpjitterbuffer latency=35 do-lost=true ! \
+  rtph265depay ! \
+  h265parse ! \
+  avdec_h265 max-threads=4 ! \
+  fpsdisplaysink video-sink="xvimagesink sync=false" text-overlay=false sync=false
+
+
+./fhss_jaguar1_fpv_fec_V2 rx 5001 trace_rx.jsonl 4500 180
 
 */
 #include <algorithm>
