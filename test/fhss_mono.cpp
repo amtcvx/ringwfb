@@ -58,7 +58,7 @@ constexpr uint32_t kMagic = 0x484F5031u;
 constexpr uint32_t kStreamMagic = 0x53545231u;  // 'STR1'
 constexpr size_t kMaxStreamPayload = 2048;
 constexpr size_t kMaxTxQueue = 2048;
-constexpr size_t kMaxPacketsPerSlot = 8;
+constexpr size_t kMaxPacketsPerSlot = 6;
 constexpr uint16_t kUdpRxPort = 5000;
 constexpr uint16_t kUdpTxPort = 5001;
 constexpr uint64_t kSeed = 0x0123456789abcdefULL, kSlotUs = 12000;
@@ -88,6 +88,8 @@ struct UdpSock {
   bool open_bind(uint16_t port) {
     fd = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return false;
+    int reuse = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
     std::memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -258,7 +260,6 @@ uint8_t slot_ch(uint64_t slot, const std::vector<uint8_t> &chs) {
   return chs[size_t(mix64(slot ^ kSeed) % chs.size())];
 }
 
-// Convert wall time delta dt_us into clock-skew-adjusted elapsed time
 inline double skew_scale(double skew_ppm) {
   return 1.0 + (skew_ppm * 1e-6);
 }
@@ -280,14 +281,15 @@ void send_beacon(IRadio *r, std::mutex &rmtx, const uint8_t ta[6],
   auto *p = reinterpret_cast<const uint8_t *>(&m);
   f.insert(f.end(), p, p + sizeof(m));
   std::lock_guard<std::mutex> lk(rmtx);
-  if (r) r->send_packet(f.data(), f.size());
+  if (r && !g_stop.load(std::memory_order_acquire)) r->send_packet(f.data(), f.size());
 }
 
 void send_stream_frame(IRadio *r, std::mutex &rmtx, const uint8_t ta[6],
                        uint64_t seq, const uint8_t *payload, uint16_t len) {
   if (!payload || len == 0 || len > kMaxStreamPayload) return;
+  // Match beacon frame header (0x40) so RX filters that pass beacons also pass stream frames
   static constexpr uint8_t kRtap[] = {0, 0, 10, 0, 0, 0x80, 0, 0, 0x08, 0};
-  uint8_t hdr[24] = {0x08, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+  uint8_t hdr[24] = {0x40, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
   std::memcpy(hdr + 10, ta, 6);
   std::memcpy(hdr + 16, ta, 6);
 
@@ -301,7 +303,7 @@ void send_stream_frame(IRadio *r, std::mutex &rmtx, const uint8_t ta[6],
   f.insert(f.end(), payload, payload + len);
 
   std::lock_guard<std::mutex> lk(rmtx);
-  if (r) r->send_packet(f.data(), f.size());
+  if (r && !g_stop.load(std::memory_order_acquire)) r->send_packet(f.data(), f.size());
 }
 }  // namespace
 
@@ -336,7 +338,7 @@ int main(int argc, char **argv) {
   auto radio = drv.CreateRadio(h, ctx, nullptr, devourer::DeviceConfig{});
   if (!radio) { libusb_release_interface(h, 0); libusb_close(h); libusb_exit(ctx); std::fclose(tr); return 1; }
 
-  std::mutex radio_mtx, usb_mtx;
+  std::mutex radio_mtx, usb_mtx, trk_mtx;
   std::atomic<bool> radio_active{true};
   {
     std::lock_guard<std::mutex> lk(radio_mtx);
@@ -424,7 +426,13 @@ int main(int argc, char **argv) {
             sh.len <= kMaxStreamPayload &&
             body_len == sizeof(sh) + sh.len) {
           const int64_t rx_t = now_us();
-          const uint64_t est_slot = rx_trk.has_prev ? rx_trk.prev_slot : 0;
+          const int64_t an = anchor.load(std::memory_order_acquire);
+          const double sppm = double(skew_ppm_milli.load(std::memory_order_acquire)) / 1000.0;
+          uint64_t est_slot = 0;
+          if (an != 0 && rx_t > an) {
+            const int64_t sync_dt = wall_to_sync_elapsed_us(rx_t - an, sppm);
+            if (sync_dt > 0) est_slot = uint64_t(sync_dt) / kSlotUs;
+          }
           pkt_trace.push(PktTraceRec{
               rx_t, PktEvKind::RX_STR, sh.seq, est_slot, sh.len,
               slot_ch(est_slot, chs), static_cast<int8_t>(pkt.RxAtrib.rssi[0]),
@@ -449,6 +457,7 @@ int main(int argc, char **argv) {
       const int64_t prev_lr = last_rx.load(std::memory_order_acquire);
       const uint32_t prev_ep = peer_ep.load(std::memory_order_acquire);
 
+      std::lock_guard<std::mutex> tlk(trk_mtx);
       const int64_t dt_since_prev = rx_trk.has_prev ? std::max<int64_t>(1, t - rx_trk.prev_t) : 0;
       const int64_t expected_obs =
           (prev_a == 0) ? obs : (prev_a + int64_t(std::llround(double(dt_since_prev) * (rx_trk.skew_ppm * 1e-6))));
@@ -588,7 +597,7 @@ int main(int argc, char **argv) {
           now_sync_dt - int64_t(cur * kSlotUs), 0, int64_t(kSlotUs - 1)));
 
       const bool is_hb_slot = ((cur % silent) == 0);
-      const uint32_t tx_phase_limit = is_hb_slot ? (kSlotUs / 3) : ((kSlotUs * 3) / 4);
+      const uint32_t tx_phase_limit = is_hb_slot ? (kSlotUs / 4) : ((kSlotUs * 2) / 3);
 
       while (master && slot_tx_count < kMaxPacketsPerSlot && phase < tx_phase_limit) {
         std::vector<uint8_t> pkt_out;
