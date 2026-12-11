@@ -1,6 +1,10 @@
 /*
 g++ -std=c++20 -O3 -march=native fhss_mono_fec.cpp -I../devourer/src ../devourer/build/libdevourer.a $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_mono_fec
 
+DEVOURER_LOG_TXPWR=1 ./fhss_mono_fec master 5 tx.jsonl MCS2/20/STBC/SGI -12
+-12 à -24 (-3 à -6 dB) : idéal sur table si le LNA du récepteur sature
++8 à +16 (+2 à +4 dB)
+
 ./fhss_mono_fec master 5 tx.jsonl
 ./fhss_mono_fec slave 5 rx.jsonl
 
@@ -335,7 +339,7 @@ int main(int argc, char **argv) {
   FILE *tr = std::fopen(argc > 3 ? argv[3] : "fhss.jsonl", "w");
   if (!tr) return 1;
   const char *tx_mode_str = (argc > 4 && argv[4][0] != '\0') ? argv[4] : kDefaultTxMode;
-
+  const int tx_pwr_offset_qdb = (argc > 5 && argv[5][0] != '\0') ? std::atoi(argv[5]) : 0;
   const uint8_t my_ta[6] = {0x02, 0x42, 0x75, 0x05, 0xd6, uint8_t(master ? 1 : 2)};
   const uint8_t peer_ta[6] = {0x02, 0x42, 0x75, 0x05, 0xd6, uint8_t(master ? 2 : 1)};
   const std::vector<uint8_t> chs = band24
@@ -363,6 +367,7 @@ int main(int argc, char **argv) {
     std::lock_guard<std::mutex> lk(radio_mtx);
     radio->InitWrite(SelectedChannel{.Channel = rv[0], .ChannelOffset = 0, .ChannelWidth = CHANNEL_WIDTH_20, .Band = 0});
     radio->SetTxMode(devourer::parse_tx_mode_str(tx_mode_str));
+    if (master && tx_pwr_offset_qdb != 0) radio->SetTxPowerOffsetQdb(tx_pwr_offset_qdb);
   }
 
   std::mutex tx_q_mtx;
