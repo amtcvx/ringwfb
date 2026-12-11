@@ -461,6 +461,7 @@ int main(int argc, char **argv) {
             body_len == sizeof(sh) + sh.len) {
           const int64_t rx_t = now_us();
           const int64_t an = anchor.load(std::memory_order_acquire);
+          last_rx.store(rx_t, std::memory_order_release);
           const double sppm = double(skew_ppm_milli.load(std::memory_order_acquire)) / 1000.0;
           uint64_t est_slot = 0;
           if (an != 0 && rx_t > an) {
