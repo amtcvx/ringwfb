@@ -10,18 +10,18 @@ g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/bui
 gst-launch-1.0 \
   videotestsrc is-live=true ! \
   video/x-raw,format=I420,width=960,height=540,framerate=30/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=1400 key-int-max=15 \
-    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=1550:vbv-bufsize=300" ! \
-  rtph265pay config-interval=1 mtu=1200 ! \
+  x264enc tune=zerolatency speed-preset=ultrafast bitrate=1200 key-int-max=15 \
+    bframes=0 vbv-buf-capacity=300 option-string="repeat-headers=1:scenecut=0" ! \
+  rtph264pay config-interval=-1 mtu=1200 ! \
   udpsink host=127.0.0.1 port=5000 sync=false async=false
 
 gst-launch-1.0 \
   udpsrc port=5001 buffer-size=524288 \
-    caps="application/x-rtp,media=video,encoding-name=H265,clock-rate=90000" ! \
+    caps="application/x-rtp,media=video,encoding-name=H264,clock-rate=90000" ! \
   rtpjitterbuffer latency=60 drop-on-latency=true ! \
-  rtph265depay ! \
-  h265parse ! \
-  avdec_h265 ! \
+  rtph264depay ! \
+  h264parse ! \
+  avdec_h264 ! \
   videoconvert ! \
   autovideosink sync=true
 
@@ -652,6 +652,11 @@ int main(int argc, char **argv) {
           const auto plen = static_cast<uint16_t>(pkt_out.size());
           send_stream_frame(radio.get(), radio_mtx, my_ta, next_seq,
                             pkt_out.data(), plen);
+          if (plen <= 128) {
+            std::this_thread::sleep_for(std::chrono::microseconds(kTxPaceUs));
+            send_stream_frame(radio.get(), radio_mtx, my_ta, next_seq,
+                              pkt_out.data(), plen);
+          }
           pkt_trace.push(PktTraceRec{
               now_us(), PktEvKind::TX_STR, next_seq, cur, plen, cur_ch, -128, 0, 0});
           ++slot_tx_count;
