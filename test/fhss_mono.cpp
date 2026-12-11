@@ -150,8 +150,7 @@ int main(int argc, char **argv) {
                              pkt.RxAtrib.stbc, pkt.RxAtrib.sgi});
     });
   });
-
-  const int64_t t0 = now_us(), grace = int64_t((3 * silent) * kSlotUs),
+  const int64_t t0 = now_us(), grace = int64_t((3 * silent + 2) * kSlotUs),
                 dwell = int64_t(chs.size() * silent * kSlotUs * 11 / 10);
   const uint32_t epoch = uint32_t(t0);
   uint64_t cur = UINT64_MAX;
