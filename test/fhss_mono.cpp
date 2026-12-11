@@ -10,9 +10,9 @@ g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/bui
 gst-launch-1.0 \
   videotestsrc is-live=true ! \
   video/x-raw,format=I420,width=960,height=540,framerate=30/1 ! \
-  x264enc tune=zerolatency speed-preset=ultrafast bitrate=1200 key-int-max=15 \
-    bframes=0 vbv-buf-capacity=300 option-string="repeat-headers=1:scenecut=0" ! \
-  rtph264pay config-interval=-1 mtu=1200 ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=1200 key-int-max=15 \
+    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=1350:vbv-bufsize=300" ! \
+  rtph265pay config-interval=-1 mtu=1200 ! \
   udpsink host=127.0.0.1 port=5000 sync=false async=false
 
 gst-launch-1.0 \
