@@ -9,19 +9,22 @@ g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/bui
 
 gst-launch-1.0 \
   videotestsrc is-live=true ! \
-  video/x-raw,format=I420,width=1280,height=720,framerate=30/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=12 \
-    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=2200:vbv-bufsize=350" ! \
+  video/x-raw,format=I420,width=960,height=540,framerate=30/1 ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=1400 key-int-max=15 \
+    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=1550:vbv-bufsize=300" ! \
   rtph265pay config-interval=1 mtu=1200 ! \
   udpsink host=127.0.0.1 port=5000 sync=false async=false
 
 gst-launch-1.0 \
-  udpsrc port=5001 caps="application/x-rtp,media=video,encoding-name=H265,clock-rate=90000" ! \
+  udpsrc port=5001 buffer-size=524288 \
+    caps="application/x-rtp,media=video,encoding-name=H265,clock-rate=90000" ! \
+  rtpjitterbuffer latency=60 drop-on-latency=true ! \
   rtph265depay ! \
   h265parse ! \
   avdec_h265 ! \
   videoconvert ! \
-  autovideosink sync=false
+  autovideosink sync=true
+
 */
 
 #include <algorithm>
