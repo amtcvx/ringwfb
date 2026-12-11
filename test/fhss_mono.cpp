@@ -7,11 +7,12 @@ g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/bui
 ./fhss_mono master 2.4 tx.jsonl
 ./fhss_mono slave 2.4 rx.jsonl
 
+
 gst-launch-1.0 \
-  videotestsrc is-live=true ! \
-  video/x-raw,format=I420,width=960,height=540,framerate=30/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=1200 key-int-max=15 \
-    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=1350:vbv-bufsize=300" ! \
+  videotestsrc is-live=true pattern=ball ! \
+  video/x-raw,format=I420,width=800,height=450,framerate=30/1 ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=900 key-int-max=15 \
+    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=1000:vbv-bufsize=250" ! \
   rtph265pay config-interval=-1 mtu=1200 ! \
   udpsink host=127.0.0.1 port=5000 sync=false async=false
 
@@ -652,11 +653,6 @@ int main(int argc, char **argv) {
           const auto plen = static_cast<uint16_t>(pkt_out.size());
           send_stream_frame(radio.get(), radio_mtx, my_ta, next_seq,
                             pkt_out.data(), plen);
-          if (plen <= 128) {
-            std::this_thread::sleep_for(std::chrono::microseconds(kTxPaceUs));
-            send_stream_frame(radio.get(), radio_mtx, my_ta, next_seq,
-                              pkt_out.data(), plen);
-          }
           pkt_trace.push(PktTraceRec{
               now_us(), PktEvKind::TX_STR, next_seq, cur, plen, cur_ch, -128, 0, 0});
           ++slot_tx_count;
