@@ -340,7 +340,7 @@ int main(int argc, char **argv) {
       ? std::vector<uint8_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}
       : std::vector<uint8_t>{36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 149, 153};
   const std::vector<uint8_t> rv = band24 ? std::vector<uint8_t>{1, 6, 11}
-                                         : std::vector<uint8_t>{36, 44, 149, 161};
+                                         : std::vector<uint8_t>{36, 44, 149, 153};
   const uint64_t silent = band24 ? 3 : 4;
   if (std::gcd(silent, chs.size()) != 1) { std::fclose(tr); return 2; }
 
