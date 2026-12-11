@@ -181,6 +181,66 @@ struct TraceRing {
   }
 };
 
+enum class PktEvKind : uint8_t { TX_STR = 1, RX_STR = 2 };
+
+struct PktTraceRec {
+  int64_t t_us;
+  PktEvKind kind;
+  uint64_t seq;
+  uint64_t slot;
+  uint16_t len;
+  uint8_t ch;
+  int8_t rssi;
+  uint8_t stbc;
+  uint8_t sgi;
+};
+
+struct PktTraceRing {
+  static constexpr size_t N = 8192;
+  PktTraceRec buf[N]{};
+  std::atomic<size_t> w{0}, r{0};
+  std::atomic<uint64_t> dropped{0};
+
+  void push(const PktTraceRec &x) {
+    const size_t wi = w.load(std::memory_order_relaxed);
+    const size_t next = (wi + 1) % N;
+    if (next == r.load(std::memory_order_acquire)) {
+      dropped.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    buf[wi] = x;
+    w.store(next, std::memory_order_release);
+  }
+
+  void drain(FILE *f) {
+    const uint64_t lost_now = dropped.exchange(0, std::memory_order_acq_rel);
+    if (lost_now > 0) {
+      std::fprintf(f, "{\"t_us\":%lld,\"ev\":\"pkt_drop\",\"ring_dropped\":%llu}\n",
+                   (long long)TraceRing::now_us(), (unsigned long long)lost_now);
+    }
+    for (size_t ri = r.load(std::memory_order_relaxed);
+         ri != w.load(std::memory_order_acquire); ri = (ri + 1) % N) {
+      const auto &x = buf[ri];
+      if (x.kind == PktEvKind::TX_STR) {
+        std::fprintf(f,
+                     "{\"t_us\":%lld,\"ev\":\"tx\",\"kind\":\"str\",\"seq\":%llu,"
+                     "\"slot\":%llu,\"ch\":%u,\"len\":%u}\n",
+                     (long long)x.t_us, (unsigned long long)x.seq,
+                     (unsigned long long)x.slot, x.ch, x.len);
+      } else {
+        std::fprintf(f,
+                     "{\"t_us\":%lld,\"ev\":\"rx\",\"kind\":\"str\",\"seq\":%llu,"
+                     "\"slot\":%llu,\"ch\":%u,\"len\":%u,\"rssi\":%d,"
+                     "\"stbc\":%u,\"sgi\":%u}\n",
+                     (long long)x.t_us, (unsigned long long)x.seq,
+                     (unsigned long long)x.slot, x.ch, x.len, int(x.rssi),
+                     x.stbc, x.sgi);
+      }
+      r.store((ri + 1) % N, std::memory_order_release);
+    }
+  }
+};
+
 int64_t now_us() { return TraceRing::now_us(); }
 
 uint64_t mix64(uint64_t x) {
@@ -301,11 +361,11 @@ int main(int argc, char **argv) {
   const int64_t grace = int64_t(((band24 ? 5 : 4) * silent + 2) * kSlotUs),
                 dwell = int64_t(chs.size() * silent * kSlotUs);
 
-  // Shared sync state: anchor (origin offset in us), skew_ppm_x1000 (fixed-point * 1000), last_rx
   std::atomic<int64_t> anchor{0}, last_rx{0};
   std::atomic<int64_t> skew_ppm_milli{0};
   std::atomic<uint32_t> peer_ep{0};
   TraceRing rx_trace;
+  PktTraceRing pkt_trace;
 
   struct RxTracker {
     bool has_prev = false;
@@ -363,6 +423,12 @@ int main(int argc, char **argv) {
             sh.len > 0 &&
             sh.len <= kMaxStreamPayload &&
             body_len == sizeof(sh) + sh.len) {
+          const int64_t rx_t = now_us();
+          const uint64_t est_slot = rx_trk.has_prev ? rx_trk.prev_slot : 0;
+          pkt_trace.push(PktTraceRec{
+              rx_t, PktEvKind::RX_STR, sh.seq, est_slot, sh.len,
+              slot_ch(est_slot, chs), static_cast<int8_t>(pkt.RxAtrib.rssi[0]),
+              pkt.RxAtrib.stbc, pkt.RxAtrib.sgi});
           if (udp_out.fd >= 0) {
             ::sendto(udp_out.fd, body + sizeof(sh), sh.len, 0,
                      reinterpret_cast<const sockaddr *>(&udp_out.addr),
@@ -383,13 +449,11 @@ int main(int argc, char **argv) {
       const int64_t prev_lr = last_rx.load(std::memory_order_acquire);
       const uint32_t prev_ep = peer_ep.load(std::memory_order_acquire);
 
-      // Predict expected origin offset using current skew rate
       const int64_t dt_since_prev = rx_trk.has_prev ? std::max<int64_t>(1, t - rx_trk.prev_t) : 0;
       const int64_t expected_obs =
           (prev_a == 0) ? obs : (prev_a + int64_t(std::llround(double(dt_since_prev) * (rx_trk.skew_ppm * 1e-6))));
       const int64_t raw_err = (prev_a == 0) ? 0 : (obs - expected_obs);
 
-      // Gate large outliers unless several consecutive outliers occur (epoch change / jump)
       const bool epoch_or_gap_reset =
           (prev_a == 0 || prev_ep != m.epoch || (t - prev_lr) >= grace || m.slot < rx_trk.prev_slot);
       bool snap = epoch_or_gap_reset;
@@ -424,7 +488,6 @@ int main(int argc, char **argv) {
         const double span_us = double(slot_delta) * double(kSlotUs);
         if (span_us > 0.0) {
           inst_drift_ppm = (double(drift_us) / span_us) * 1e6;
-          // Update proportional + integral skew estimate (bounded to +-500 ppm)
           const double dt_sec = std::max(1e-3, double(dt_since_prev) * 1e-6);
           const double err_ppm_sample = (double(raw_err) / std::max(1.0, double(dt_since_prev))) * 1e6;
           rx_trk.skew_ppm = std::clamp(
@@ -436,7 +499,6 @@ int main(int argc, char **argv) {
         }
       }
 
-      // Smooth phase offset update (PI-style damping, faster when error is moderate, gentle on noise)
       const int64_t err = snap ? 0 : raw_err;
       const int64_t step_gain_div = (std::abs(err) > 2500) ? 2 : 4;
       const int64_t next_a = snap
@@ -477,6 +539,7 @@ int main(int argc, char **argv) {
 
   while (!g_stop.load(std::memory_order_acquire)) {
     rx_trace.drain(tr);
+    pkt_trace.drain(tr);
     const int64_t t = now_us();
     const int64_t lr = last_rx.load(std::memory_order_acquire);
     const int64_t an = anchor.load(std::memory_order_acquire);
@@ -527,7 +590,6 @@ int main(int argc, char **argv) {
       const bool is_hb_slot = ((cur % silent) == 0);
       const uint32_t tx_phase_limit = is_hb_slot ? (kSlotUs / 3) : ((kSlotUs * 3) / 4);
 
-      // Drain queued stream packets up to per-slot budget before beacon window
       while (master && slot_tx_count < kMaxPacketsPerSlot && phase < tx_phase_limit) {
         std::vector<uint8_t> pkt_out;
         {
@@ -537,8 +599,13 @@ int main(int argc, char **argv) {
           tx_udp_q.pop_front();
         }
         if (!pkt_out.empty()) {
-          send_stream_frame(radio.get(), radio_mtx, my_ta, ++stream_seq,
-                            pkt_out.data(), static_cast<uint16_t>(pkt_out.size()));
+          const uint64_t next_seq = ++stream_seq;
+          const uint8_t cur_ch = slot_ch(cur, chs);
+          const auto plen = static_cast<uint16_t>(pkt_out.size());
+          send_stream_frame(radio.get(), radio_mtx, my_ta, next_seq,
+                            pkt_out.data(), plen);
+          pkt_trace.push(PktTraceRec{
+              now_us(), PktEvKind::TX_STR, next_seq, cur, plen, cur_ch, -128, 0, 0});
           ++slot_tx_count;
         }
       }
@@ -586,6 +653,7 @@ int main(int argc, char **argv) {
   udp_in.close_sock();
   udp_out.close_sock();
   rx_trace.drain(tr);
+  pkt_trace.drain(tr);
   std::fflush(tr);
   std::fclose(tr);
   {
