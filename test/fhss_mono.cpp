@@ -13,13 +13,13 @@ gst-launch-1.0 \
   video/x-raw,format=I420,width=800,height=450,framerate=30/1 ! \
   x265enc tune=zerolatency speed-preset=ultrafast bitrate=900 key-int-max=15 \
     option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=1000:vbv-bufsize=250" ! \
-  rtph265pay config-interval=-1 mtu=1200 ! \
+  rtph265pay config-interval=-1 mtu=800 ! \
   udpsink host=127.0.0.1 port=5000 sync=false async=false
 
 gst-launch-1.0 \
   udpsrc port=5001 buffer-size=524288 \
     caps="application/x-rtp,media=video,encoding-name=H265,clock-rate=90000" ! \
-  rtpjitterbuffer latency=60 drop-on-latency=true ! \
+  rtpjitterbuffer latency=120 drop-on-latency=true ! \
   rtph265depay ! \
   h265parse ! \
   avdec_h265 ! \
@@ -361,7 +361,6 @@ int main(int argc, char **argv) {
   {
     std::lock_guard<std::mutex> lk(radio_mtx);
     radio->InitWrite(SelectedChannel{.Channel = rv[0], .ChannelOffset = 0, .ChannelWidth = CHANNEL_WIDTH_20, .Band = 0});
-    if (master) radio->SetCcaMode(true);
     radio->SetTxMode(devourer::parse_tx_mode_str(tx_mode_str));
   }
 
