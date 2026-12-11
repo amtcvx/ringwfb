@@ -6,9 +6,7 @@ g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/bui
 
 ./fhss_mono master 2.4 tx.jsonl
 ./fhss_mono slave 2.4 rx.jsonl 
-
 */
-// fhss_mono.cpp
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -23,9 +21,9 @@ g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/bui
 #include <libusb.h>
 #include "DeviceConfig.h"
 #include "IRadio.h"
+#include "RadiotapBuilder.h"
 #include "RxPacket.h"
 #include "SelectedChannel.h"
-#include "RadiotapBuilder.h"
 #include "TxMode.h"
 #include "WiFiDriver.h"
 #include "logger.h"
@@ -121,6 +119,7 @@ int main(int argc, char **argv) {
   auto radio = drv.CreateRadio(h, ctx, nullptr, devourer::DeviceConfig{});
   if (!radio) { libusb_release_interface(h, 0); libusb_close(h); libusb_exit(ctx); std::fclose(tr); return 1; }
   radio->InitWrite(SelectedChannel{.Channel = rv[0], .ChannelOffset = 0, .ChannelWidth = CHANNEL_WIDTH_20, .Band = 0});
+  if (master) radio->SetCcaMode(true);
   radio->SetTxMode(devourer::parse_tx_mode_str("MCS0/20/STBC/SGI"));
 
   std::atomic<int64_t> anchor{0}, last_rx{0};
@@ -150,7 +149,9 @@ int main(int argc, char **argv) {
                              pkt.RxAtrib.stbc, pkt.RxAtrib.sgi});
     });
   });
-  const int64_t t0 = now_us(), grace = int64_t((3 * silent + 2) * kSlotUs),
+
+  const int64_t t0 = now_us(),
+                grace = int64_t(((band24 ? 4 : 3) * silent + 2) * kSlotUs),
                 dwell = int64_t(chs.size() * silent * kSlotUs * 11 / 10);
   const uint32_t epoch = uint32_t(t0);
   uint64_t cur = UINT64_MAX;
@@ -213,4 +214,3 @@ int main(int argc, char **argv) {
   libusb_close(h);
   libusb_exit(ctx);
 }
-
