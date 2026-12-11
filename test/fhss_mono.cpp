@@ -487,9 +487,9 @@ int main(int argc, char **argv) {
       const bool epoch_or_gap_reset =
           (prev_a == 0 || prev_ep != m.epoch || (t - prev_lr) >= grace || m.slot < rx_trk.prev_slot);
       bool snap = epoch_or_gap_reset;
-      if (!snap && std::abs(raw_err) > int64_t(kSlotUs / 2)) {
+      if (!snap && std::abs(raw_err) > 2500) {
         ++rx_trk.outlier_streak;
-        if (rx_trk.outlier_streak >= 3) {
+        if (rx_trk.outlier_streak >= 2) {
           snap = true;
           rx_trk.outlier_streak = 0;
         }
@@ -527,7 +527,7 @@ int main(int argc, char **argv) {
           }
           const double alpha = std::clamp(dt_sec / (dt_sec + 0.5), 0.05, 0.6);
           rx_trk.filtered_drift_ppm =
-              (1.0 - alpha) * rx_trk.filtered_drift_ppm + alpha * inst_drift_ppm;
+              (1.0 - alpha) * rx_trk.filtered_drift_ppm + alpha * std::clamp(inst_drift_ppm, -500.0, 500.0);
         }
       }
 
