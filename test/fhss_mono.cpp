@@ -67,7 +67,7 @@ constexpr uint16_t kUdpRxPort = 5000;
 constexpr uint16_t kUdpTxPort = 5001;
 constexpr uint64_t kSeed = 0x0123456789abcdefULL, kSlotUs = 20000;
 constexpr uint32_t kTxGuardUs = 2200;
-constexpr uint32_t kTxStartDelayUs = 800;
+constexpr uint32_t kTxStartDelayUs = 1100;
 constexpr uint32_t kTxPaceUs = 350;
 constexpr int64_t kSlaveHopLeadUs = 0;
 constexpr const char *kDefaultTxMode = "MCS2/20/STBC/SGI";
@@ -338,8 +338,7 @@ int main(int argc, char **argv) {
   const uint8_t peer_ta[6] = {0x02, 0x42, 0x75, 0x05, 0xd6, uint8_t(master ? 2 : 1)};
   const std::vector<uint8_t> chs = band24
       ? std::vector<uint8_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}
-      : std::vector<uint8_t>{36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112,
-                             116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165};
+      : std::vector<uint8_t>{36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 149, 153};
   const std::vector<uint8_t> rv = band24 ? std::vector<uint8_t>{1, 6, 11}
                                          : std::vector<uint8_t>{36, 44, 149, 161};
   const uint64_t silent = band24 ? 3 : 4;
@@ -378,7 +377,7 @@ int main(int argc, char **argv) {
     }
   }
 
-  const int64_t grace = int64_t(((band24 ? 8 : 5) * silent + 2) * kSlotUs),
+  const int64_t grace = int64_t((8 * silent + 2) * kSlotUs),
                 dwell = int64_t(4 * silent * kSlotUs);
 
   std::atomic<int64_t> anchor{0}, last_rx{0};
