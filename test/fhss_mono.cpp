@@ -10,8 +10,8 @@ g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/bui
 gst-launch-1.0 \
   videotestsrc is-live=true ! \
   video/x-raw,format=I420,width=1280,height=720,framerate=30/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2200 key-int-max=15 \
-    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:intra-refresh=1:vbv-maxrate=2400:vbv-bufsize=350" ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=12 \
+    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=2200:vbv-bufsize=350" ! \
   rtph265pay config-interval=1 mtu=1200 ! \
   udpsink host=127.0.0.1 port=5000 sync=false async=false
 
@@ -58,13 +58,13 @@ constexpr uint32_t kMagic = 0x484F5031u;
 constexpr uint32_t kStreamMagic = 0x53545231u;  // 'STR1'
 constexpr size_t kMaxStreamPayload = 2048;
 constexpr size_t kMaxTxQueue = 128;
-constexpr size_t kMaxPacketsPerSlot = 6;
+constexpr size_t kMaxPacketsPerSlot = 5;
 constexpr uint16_t kUdpRxPort = 5000;
 constexpr uint16_t kUdpTxPort = 5001;
 constexpr uint64_t kSeed = 0x0123456789abcdefULL, kSlotUs = 12000;
 constexpr uint32_t kTxGuardUs = 2500;
 constexpr uint32_t kTxStartDelayUs = 800;
-constexpr uint32_t kTxPaceUs = 250;
+constexpr uint32_t kTxPaceUs = 550;
 constexpr int64_t kSlaveHopLeadUs = 300;
 constexpr const char *kDefaultTxMode = "MCS2/20/STBC/SGI";
 constexpr double kMaxSkewPpm = 120.0;
