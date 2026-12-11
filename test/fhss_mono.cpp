@@ -8,7 +8,7 @@ g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/bui
 ./fhss_mono slave 2.4 rx.jsonl 
 
 */
-
+// fhss_mono.cpp
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -25,6 +25,8 @@ g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/bui
 #include "IRadio.h"
 #include "RxPacket.h"
 #include "SelectedChannel.h"
+#include "RadiotapBuilder.h"
+#include "TxMode.h"
 #include "WiFiDriver.h"
 #include "logger.h"
 
@@ -36,7 +38,7 @@ std::atomic<bool> g_stop{false};
 struct Marker { uint32_t magic, epoch; uint64_t slot; uint32_t phase, tag; };
 static_assert(sizeof(Marker) == 24);
 
-struct TraceRec { int64_t t_us, err_us; uint64_t slot; uint8_t ch, rssi; };
+struct TraceRec { int64_t t_us, err_us; uint64_t slot; uint8_t ch, rssi, stbc, sgi; };
 struct TraceRing {
   static constexpr size_t N = 1024;
   TraceRec buf[N]{};
@@ -51,8 +53,8 @@ struct TraceRing {
     for (size_t ri = r.load(std::memory_order_relaxed);
          ri != w.load(std::memory_order_acquire); ri = (ri + 1) % N) {
       const auto &x = buf[ri];
-      std::fprintf(f, "{\"t_us\":%lld,\"ev\":\"rx\",\"slot\":%llu,\"err_us\":%lld,\"rssi\":%u}\n",
-                   (long long)x.t_us, (unsigned long long)x.slot, (long long)x.err_us, x.rssi);
+      std::fprintf(f, "{\"t_us\":%lld,\"ev\":\"rx\",\"slot\":%llu,\"ch\":%u,\"err_us\":%lld,\"rssi\":%u,\"stbc\":%u,\"sgi\":%u}\n",
+                   (long long)x.t_us, (unsigned long long)x.slot, x.ch, (long long)x.err_us, x.rssi, x.stbc, x.sgi);
       r.store((ri + 1) % N, std::memory_order_release);
     }
   }
@@ -70,8 +72,11 @@ uint64_t mix64(uint64_t x) {
 uint32_t tag_of(const Marker &m) {
   return uint32_t(mix64(kSeed ^ m.slot ^ (uint64_t(m.epoch) << 32) ^ m.phase));
 }
+uint8_t slot_ch(uint64_t slot, const std::vector<uint8_t> &chs) {
+  return chs[size_t(mix64(slot ^ kSeed) % chs.size())];
+}
 void send_beacon(IRadio *r, const uint8_t ta[6], uint32_t epoch, uint64_t slot, uint32_t phase) {
-  static constexpr uint8_t kRtap[] = {0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 8, 0};
+  static constexpr uint8_t kRtap[] = {0, 0, 10, 0, 0, 0x80, 0, 0, 0x08, 0};
   uint8_t hdr[24] = {0x40, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
   std::memcpy(hdr + 10, ta, 6);
   std::memcpy(hdr + 16, ta, 6);
@@ -102,7 +107,7 @@ int main(int argc, char **argv) {
                              116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165};
   const std::vector<uint8_t> rv = band24 ? std::vector<uint8_t>{1, 6, 11}
                                          : std::vector<uint8_t>{36, 44, 149, 161};
-  const uint64_t silent = band24 ? 5 : 8;
+  const uint64_t silent = band24 ? 3 : 4;
   if (std::gcd(silent, chs.size()) != 1) { std::fclose(tr); return 2; }
 
   libusb_context *ctx = nullptr;
@@ -116,6 +121,7 @@ int main(int argc, char **argv) {
   auto radio = drv.CreateRadio(h, ctx, nullptr, devourer::DeviceConfig{});
   if (!radio) { libusb_release_interface(h, 0); libusb_close(h); libusb_exit(ctx); std::fclose(tr); return 1; }
   radio->InitWrite(SelectedChannel{.Channel = rv[0], .ChannelOffset = 0, .ChannelWidth = CHANNEL_WIDTH_20, .Band = 0});
+  radio->SetTxMode(devourer::parse_tx_mode_str("MCS0/20/STBC/SGI"));
 
   std::atomic<int64_t> anchor{0}, last_rx{0};
   std::atomic<uint32_t> peer_ep{0};
@@ -140,12 +146,13 @@ int main(int argc, char **argv) {
       a = (a == 0 || prev != m.epoch) ? obs : a + std::clamp<int64_t>(err, -2000, 2000) / 4;
       anchor.store(a, std::memory_order_relaxed);
       last_rx.store(t, std::memory_order_release);
-      rx_trace.push(TraceRec{t, err, m.slot, 0, pkt.RxAtrib.rssi[0]});
+      rx_trace.push(TraceRec{t, err, m.slot, slot_ch(m.slot, chs), pkt.RxAtrib.rssi[0],
+                             pkt.RxAtrib.stbc, pkt.RxAtrib.sgi});
     });
   });
 
-  const int64_t t0 = now_us(), grace = int64_t((silent + 4) * kSlotUs),
-                dwell = int64_t(chs.size() * kSlotUs * 11 / 10);
+  const int64_t t0 = now_us(), grace = int64_t((3 * silent) * kSlotUs),
+                dwell = int64_t(chs.size() * silent * kSlotUs * 11 / 10);
   const uint32_t epoch = uint32_t(t0);
   uint64_t cur = UINT64_MAX;
   bool sent = false, was_locked = false;
@@ -167,7 +174,7 @@ int main(int argc, char **argv) {
       if (cur == UINT64_MAX || slot > cur) {
         cur = slot;
         sent = false;
-        const uint8_t ch = chs[size_t(mix64(slot ^ kSeed) % chs.size())];
+        const uint8_t ch = slot_ch(cur, chs);
         const int64_t rt0 = now_us();
         radio->FastRetune(ch, true);
         std::fprintf(tr, "{\"t_us\":%lld,\"ev\":\"hop\",\"slot\":%llu,\"ch\":%u,\"rt_us\":%lld}\n",
