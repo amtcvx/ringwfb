@@ -7,12 +7,14 @@ g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/bui
 ./fhss_mono master 2.4 tx.jsonl
 ./fhss_mono slave 2.4 rx.jsonl 
 */
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <numeric>
@@ -122,6 +124,9 @@ int main(int argc, char **argv) {
   if (master) radio->SetCcaMode(true);
   radio->SetTxMode(devourer::parse_tx_mode_str("MCS0/20/STBC/SGI"));
 
+  const int64_t grace = int64_t(((band24 ? 4 : 3) * silent + 2) * kSlotUs),
+                dwell = int64_t(chs.size() * silent * kSlotUs * 11 / 10);
+
   std::atomic<int64_t> anchor{0}, last_rx{0};
   std::atomic<uint32_t> peer_ep{0};
   TraceRing rx_trace;
@@ -141,8 +146,11 @@ int main(int argc, char **argv) {
       const int64_t t = now_us(), obs = t - m.phase - int64_t(m.slot * kSlotUs);
       int64_t a = anchor.load(std::memory_order_relaxed);
       const uint32_t prev = peer_ep.exchange(m.epoch, std::memory_order_relaxed);
-      const int64_t err = (a == 0 || prev != m.epoch) ? 0 : (obs - a);
-      a = (a == 0 || prev != m.epoch) ? obs : a + std::clamp<int64_t>(err, -2000, 2000) / 4;
+      const bool snap = (a == 0 || prev != m.epoch ||
+                         (t - last_rx.load(std::memory_order_relaxed)) >= grace ||
+                         std::abs(obs - a) > int64_t(kSlotUs));
+      const int64_t err = snap ? 0 : (obs - a);
+      a = snap ? obs : a + std::clamp<int64_t>(err, -2000, 2000) / 4;
       anchor.store(a, std::memory_order_relaxed);
       last_rx.store(t, std::memory_order_release);
       rx_trace.push(TraceRec{t, err, m.slot, slot_ch(m.slot, chs), pkt.RxAtrib.rssi[0],
@@ -150,9 +158,7 @@ int main(int argc, char **argv) {
     });
   });
 
-  const int64_t t0 = now_us(),
-                grace = int64_t(((band24 ? 4 : 3) * silent + 2) * kSlotUs),
-                dwell = int64_t(chs.size() * silent * kSlotUs * 11 / 10);
+  const int64_t t0 = now_us();
   const uint32_t epoch = uint32_t(t0);
   uint64_t cur = UINT64_MAX;
   bool sent = false, was_locked = false;
@@ -214,3 +220,4 @@ int main(int argc, char **argv) {
   libusb_close(h);
   libusb_exit(ctx);
 }
+
