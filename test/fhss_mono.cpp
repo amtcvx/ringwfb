@@ -66,10 +66,10 @@ constexpr size_t kMaxPacketsPerSlot = 5;
 constexpr uint16_t kUdpRxPort = 5000;
 constexpr uint16_t kUdpTxPort = 5001;
 constexpr uint64_t kSeed = 0x0123456789abcdefULL, kSlotUs = 12000;
-constexpr uint32_t kTxGuardUs = 2500;
+constexpr uint32_t kTxGuardUs = 3200;
 constexpr uint32_t kTxStartDelayUs = 800;
 constexpr uint32_t kTxPaceUs = 550;
-constexpr int64_t kSlaveHopLeadUs = 300;
+constexpr int64_t kSlaveHopLeadUs = 0;
 constexpr const char *kDefaultTxMode = "MCS2/20/STBC/SGI";
 constexpr double kMaxSkewPpm = 120.0;
 std::atomic<bool> g_stop{false};
@@ -379,7 +379,7 @@ int main(int argc, char **argv) {
   }
 
   const int64_t grace = int64_t(((band24 ? 8 : 5) * silent + 2) * kSlotUs),
-                dwell = int64_t(chs.size() * silent * kSlotUs);
+                dwell = int64_t(4 * silent * kSlotUs);
 
   std::atomic<int64_t> anchor{0}, last_rx{0};
   std::atomic<int64_t> skew_ppm_milli{0};
