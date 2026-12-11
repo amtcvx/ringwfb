@@ -64,7 +64,7 @@ constexpr uint16_t kUdpTxPort = 5001;
 constexpr uint64_t kSeed = 0x0123456789abcdefULL, kSlotUs = 12000;
 constexpr uint32_t kTxGuardUs = 2500;
 constexpr const char *kDefaultTxMode = "MCS2/20/STBC/SGI";
-constexpr double kMaxSkewPpm = 500.0;
+constexpr double kMaxSkewPpm = 120.0;
 std::atomic<bool> g_stop{false};
 
 struct Marker {
@@ -372,7 +372,7 @@ int main(int argc, char **argv) {
     }
   }
 
-  const int64_t grace = int64_t(((band24 ? 5 : 4) * silent + 2) * kSlotUs),
+  const int64_t grace = int64_t(((band24 ? 8 : 5) * silent + 2) * kSlotUs),
                 dwell = int64_t(chs.size() * silent * kSlotUs);
 
   std::atomic<int64_t> anchor{0}, last_rx{0};
@@ -513,10 +513,12 @@ int main(int argc, char **argv) {
         if (span_us > 0.0) {
           inst_drift_ppm = (double(drift_us) / span_us) * 1e6;
           const double dt_sec = std::max(1e-3, double(dt_since_prev) * 1e-6);
-          const double err_ppm_sample = (double(raw_err) / std::max(1.0, double(dt_since_prev))) * 1e6;
-          rx_trk.skew_ppm = std::clamp(
-              rx_trk.skew_ppm + 0.15 * err_ppm_sample + 0.02 * err_ppm_sample * dt_sec,
-              -kMaxSkewPpm, kMaxSkewPpm);
+          if (missed_hb == 0 && dt_since_prev >= 100000) {
+            const double err_ppm_sample = std::clamp(
+                (double(raw_err) / double(dt_since_prev)) * 1e6, -200.0, 200.0);
+            rx_trk.skew_ppm = std::clamp(
+                rx_trk.skew_ppm + 0.05 * err_ppm_sample, -kMaxSkewPpm, kMaxSkewPpm);
+          }
           const double alpha = std::clamp(dt_sec / (dt_sec + 0.5), 0.05, 0.6);
           rx_trk.filtered_drift_ppm =
               (1.0 - alpha) * rx_trk.filtered_drift_ppm + alpha * inst_drift_ppm;
@@ -614,13 +616,15 @@ int main(int argc, char **argv) {
       const bool is_hb_slot = ((cur % silent) == 0);
       if (master && !sent && is_hb_slot) {
         const uint32_t hb_phase = compute_phase(now_us(), org, cur, master, skew_ppm);
-        ++hb_seq;
-        send_beacon(radio.get(), radio_mtx, my_ta, epoch, cur, hb_phase, hb_seq);
         sent = true;
-        std::fprintf(
-            tr,
-            "{\"t_us\":%lld,\"ev\":\"hb\",\"slot\":%llu,\"phase\":%u,\"hb_seq\":%llu}\n",
-            (long long)now_us(), (unsigned long long)cur, hb_phase, (unsigned long long)hb_seq);
+        if (hb_phase <= kSlotUs - 3000) {
+          ++hb_seq;
+          send_beacon(radio.get(), radio_mtx, my_ta, epoch, cur, hb_phase, hb_seq);
+          std::fprintf(
+              tr,
+              "{\"t_us\":%lld,\"ev\":\"hb\",\"slot\":%llu,\"phase\":%u,\"hb_seq\":%llu}\n",
+              (long long)now_us(), (unsigned long long)cur, hb_phase, (unsigned long long)hb_seq);
+        }
       }
 
       const uint32_t tx_phase_limit = uint32_t(kSlotUs - kTxGuardUs);
