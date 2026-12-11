@@ -409,7 +409,8 @@ int main(int argc, char **argv) {
     uint8_t data[kFecK][kMaxStreamPayload]{};
     uint16_t parity_len = 0;
     uint8_t parity[kMaxStreamPayload + 2]{};
-  } fec_rx;
+  };
+  FecRxBlock fec_rx[8]{};
 
   std::thread udp_tx_thread([&] {
     if (!master || udp_in.fd < 0) return;
@@ -482,17 +483,18 @@ int main(int argc, char **argv) {
               const uint16_t idx = sh.reserved & 0x00FFu;
               if (idx > kFecK) return;
               const uint64_t block_base = (idx == kFecK) ? sh.seq : (sh.seq - idx);
-              if (fec_rx.base_seq != block_base) {
-                fec_rx = FecRxBlock{};
-                fec_rx.base_seq = block_base;
-              }
-    
+              FecRxBlock &blk = fec_rx[(block_base / kFecK) % 8];
+              if (blk.base_seq != block_base) {
+                blk = FecRxBlock{};
+                blk.base_seq = block_base;
+	      }
+
               const uint8_t *payload = body + sizeof(sh);
               if (idx < kFecK) {
-                if (!fec_rx.got[idx]) {
-                  fec_rx.got[idx] = true;
-                  fec_rx.len[idx] = sh.len;
-                  std::memcpy(fec_rx.data[idx], payload, sh.len);
+                if (!blk.got[idx]) {
+                  blk.got[idx] = true;
+                  blk.len[idx] = sh.len;
+                  std::memcpy(blk.data[idx], payload, sh.len);
                   if (udp_out.fd >= 0) {
                     ::sendto(udp_out.fd, payload, sh.len, 0,
                              reinterpret_cast<const sockaddr *>(&udp_out.addr),
@@ -500,36 +502,37 @@ int main(int argc, char **argv) {
                   }
                 }
               } else if (sh.len >= 2 && sh.len <= kMaxStreamPayload + 2) {
-                fec_rx.got_parity = true;
-                fec_rx.parity_len = sh.len - 2;
-                std::memcpy(fec_rx.parity, payload, sh.len);
+                blk.got_parity = true;
+                blk.parity_len = sh.len - 2;
+                std::memcpy(blk.parity, payload, sh.len);
               }
-    
-              if (!fec_rx.recovered && fec_rx.got_parity) {
+   
+              if (!blk.recovered && blk.got_parity) {
                 size_t present = 0;
                 size_t miss = kFecK;
                 for (size_t i = 0; i < kFecK; ++i) {
-                  if (fec_rx.got[i]) ++present;
+                if (blk.got[i]) ++present;
                   else miss = i;
                 }
                 if (present == kFecK - 1 && miss < kFecK) {
-                  uint16_t rec_len = uint16_t(fec_rx.parity[0]) | (uint16_t(fec_rx.parity[1]) << 8);
+                  uint16_t rec_len = uint16_t(blk.parity[0]) | (uint16_t(blk.parity[1]) << 8);
                   for (size_t i = 0; i < kFecK; ++i) {
-                    if (i != miss) rec_len ^= fec_rx.len[i];
+                  if (i != miss) rec_len ^= blk.len[i];
+                    if (i != miss) rec_len ^= blk.len[i];
                   }
-                  if (rec_len > 0 && rec_len <= kMaxStreamPayload && rec_len <= fec_rx.parity_len) {
+                  if (rec_len > 0 && rec_len <= kMaxStreamPayload && rec_len <= blk.parity_len) {
                     for (size_t b = 0; b < rec_len; ++b) {
-                      uint8_t v = fec_rx.parity[2 + b];
+                      uint8_t v = blk.parity[2 + b];
                       for (size_t i = 0; i < kFecK; ++i) {
-                        if (i != miss && b < fec_rx.len[i]) v ^= fec_rx.data[i][b];
+                        if (i != miss && b < blk.len[i]) v ^= blk.data[i][b];
                       }
-                      fec_rx.data[miss][b] = v;
+                      blk.data[miss][b] = v;
                     }
-                    fec_rx.got[miss] = true;
-                    fec_rx.len[miss] = rec_len;
-                    fec_rx.recovered = true;
+                    blk.got[miss] = true;
+                    blk.len[miss] = rec_len;
+                    blk.recovered = true;
                     if (udp_out.fd >= 0) {
-                      ::sendto(udp_out.fd, fec_rx.data[miss], rec_len, 0,
+                      ::sendto(udp_out.fd, blk.data[miss], rec_len, 0,
                                reinterpret_cast<const sockaddr *>(&udp_out.addr),
                                sizeof(udp_out.addr));
                     }
