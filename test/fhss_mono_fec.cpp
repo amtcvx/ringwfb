@@ -1,11 +1,11 @@
 /*
-g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/build/libdevourer.a $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_mono
+g++ -std=c++20 -O3 -march=native fhss_mono_fec.cpp -I../devourer/src ../devourer/build/libdevourer.a $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_mono_fec
 
-./fhss_mono master 5 tx.jsonl
-./fhss_mono slave 5 rx.jsonl
+./fhss_mono_fec master 5 tx.jsonl
+./fhss_mono_fec slave 5 rx.jsonl
 
-./fhss_mono master 2.4 tx.jsonl
-./fhss_mono slave 2.4 rx.jsonl
+./fhss_mono_fec master 2.4 tx.jsonl
+./fhss_mono_fec slave 2.4 rx.jsonl
 
 
 gst-launch-1.0 \
@@ -61,6 +61,8 @@ namespace {
 constexpr uint32_t kMagic = 0x484F5031u;
 constexpr uint32_t kStreamMagic = 0x53545231u;  // 'STR1'
 constexpr size_t kMaxStreamPayload = 2048;
+constexpr size_t kFecK = 4;
+constexpr uint16_t kFecFlag = 0x8000u;
 constexpr size_t kMaxTxQueue = 128;
 constexpr size_t kMaxPacketsPerSlot = 8;
 constexpr uint16_t kUdpRxPort = 5000;
@@ -302,7 +304,7 @@ void send_beacon(IRadio *r, std::mutex &rmtx, const uint8_t ta[6],
 }
 
 void send_stream_frame(IRadio *r, std::mutex &rmtx, const uint8_t ta[6],
-                       uint64_t seq, const uint8_t *payload, uint16_t len) {
+                       uint64_t seq, const uint8_t *payload, uint16_t len, uint16_t flags = 0) {
   if (!payload || len == 0 || len > kMaxStreamPayload) return;
   // Match beacon frame header (0x40) so RX filters that pass beacons also pass stream frames
   static constexpr uint8_t kRtap[] = {0, 0, 10, 0, 0, 0x80, 0, 0, 0x08, 0};
@@ -310,7 +312,7 @@ void send_stream_frame(IRadio *r, std::mutex &rmtx, const uint8_t ta[6],
   std::memcpy(hdr + 10, ta, 6);
   std::memcpy(hdr + 16, ta, 6);
 
-  StreamHdr sh{seq, kStreamMagic, len, 0};
+  StreamHdr sh{seq, kStreamMagic, len, flags};
   std::vector<uint8_t> f;
   f.reserve(sizeof(kRtap) + sizeof(hdr) + sizeof(sh) + len);
   f.insert(f.end(), kRtap, kRtap + sizeof(kRtap));
@@ -398,6 +400,17 @@ int main(int argc, char **argv) {
     int outlier_streak = 0;
   } rx_trk;
 
+  struct FecRxBlock {
+    uint64_t base_seq = UINT64_MAX;
+    bool got[kFecK]{};
+    bool got_parity = false;
+    bool recovered = false;
+    uint16_t len[kFecK]{};
+    uint8_t data[kFecK][kMaxStreamPayload]{};
+    uint16_t parity_len = 0;
+    uint8_t parity[kMaxStreamPayload + 2]{};
+  } fec_rx;
+
   std::thread udp_tx_thread([&] {
     if (!master || udp_in.fd < 0) return;
     std::vector<uint8_t> buf(kMaxStreamPayload);
@@ -457,10 +470,71 @@ int main(int argc, char **argv) {
               rx_t, PktEvKind::RX_STR, sh.seq, est_slot, sh.len,
               slot_ch(est_slot, chs), static_cast<int8_t>(pkt.RxAtrib.rssi[0]),
               pkt.RxAtrib.stbc, pkt.RxAtrib.sgi});
-          if (udp_out.fd >= 0) {
-            ::sendto(udp_out.fd, body + sizeof(sh), sh.len, 0,
-                     reinterpret_cast<const sockaddr *>(&udp_out.addr),
-                     sizeof(udp_out.addr));
+              if ((sh.reserved & kFecFlag) == 0) {
+                if (udp_out.fd >= 0) {
+                  ::sendto(udp_out.fd, body + sizeof(sh), sh.len, 0,
+                           reinterpret_cast<const sockaddr *>(&udp_out.addr),
+                           sizeof(udp_out.addr));
+                }
+                return;
+              }
+    
+              const uint16_t idx = sh.reserved & 0x00FFu;
+              if (idx > kFecK) return;
+              const uint64_t block_base = (idx == kFecK) ? sh.seq : (sh.seq - idx);
+              if (fec_rx.base_seq != block_base) {
+                fec_rx = FecRxBlock{};
+                fec_rx.base_seq = block_base;
+              }
+    
+              const uint8_t *payload = body + sizeof(sh);
+              if (idx < kFecK) {
+                if (!fec_rx.got[idx]) {
+                  fec_rx.got[idx] = true;
+                  fec_rx.len[idx] = sh.len;
+                  std::memcpy(fec_rx.data[idx], payload, sh.len);
+                  if (udp_out.fd >= 0) {
+                    ::sendto(udp_out.fd, payload, sh.len, 0,
+                             reinterpret_cast<const sockaddr *>(&udp_out.addr),
+                             sizeof(udp_out.addr));
+                  }
+                }
+              } else if (sh.len >= 2 && sh.len <= kMaxStreamPayload + 2) {
+                fec_rx.got_parity = true;
+                fec_rx.parity_len = sh.len - 2;
+                std::memcpy(fec_rx.parity, payload, sh.len);
+              }
+    
+              if (!fec_rx.recovered && fec_rx.got_parity) {
+                size_t present = 0;
+                size_t miss = kFecK;
+                for (size_t i = 0; i < kFecK; ++i) {
+                  if (fec_rx.got[i]) ++present;
+                  else miss = i;
+                }
+                if (present == kFecK - 1 && miss < kFecK) {
+                  uint16_t rec_len = uint16_t(fec_rx.parity[0]) | (uint16_t(fec_rx.parity[1]) << 8);
+                  for (size_t i = 0; i < kFecK; ++i) {
+                    if (i != miss) rec_len ^= fec_rx.len[i];
+                  }
+                  if (rec_len > 0 && rec_len <= kMaxStreamPayload && rec_len <= fec_rx.parity_len) {
+                    for (size_t b = 0; b < rec_len; ++b) {
+                      uint8_t v = fec_rx.parity[2 + b];
+                      for (size_t i = 0; i < kFecK; ++i) {
+                        if (i != miss && b < fec_rx.len[i]) v ^= fec_rx.data[i][b];
+                      }
+                      fec_rx.data[miss][b] = v;
+                    }
+                    fec_rx.got[miss] = true;
+                    fec_rx.len[miss] = rec_len;
+                    fec_rx.recovered = true;
+                    if (udp_out.fd >= 0) {
+                      ::sendto(udp_out.fd, fec_rx.data[miss], rec_len, 0,
+                               reinterpret_cast<const sockaddr *>(&udp_out.addr),
+                               sizeof(udp_out.addr));
+                    }
+                  }
+                }
           }
           return;
         }
@@ -566,6 +640,10 @@ int main(int argc, char **argv) {
   uint64_t cur = UINT64_MAX;
   uint64_t hb_seq = 0;
   uint64_t stream_seq = 0;
+  uint64_t fec_tx_base = 1;
+  size_t fec_tx_cnt = 0;
+  uint16_t fec_tx_len_xor = 0;
+  std::vector<uint8_t> fec_tx_xor(kMaxStreamPayload, 0);
   size_t slot_tx_count = 0;
   bool sent = false, was_locked = false;
   size_t rvi = 0;
@@ -652,12 +730,38 @@ int main(int argc, char **argv) {
           const uint64_t next_seq = ++stream_seq;
           const uint8_t cur_ch = slot_ch(cur, chs);
           const auto plen = static_cast<uint16_t>(pkt_out.size());
+          if (fec_tx_cnt == 0) {
+            fec_tx_base = next_seq;
+            fec_tx_len_xor = 0;
+            std::fill(fec_tx_xor.begin(), fec_tx_xor.end(), 0);
+          }
+          const auto idx = static_cast<uint16_t>(fec_tx_cnt);
           send_stream_frame(radio.get(), radio_mtx, my_ta, next_seq,
-                            pkt_out.data(), plen);
+                            pkt_out.data(), plen, uint16_t(kFecFlag | idx));
           pkt_trace.push(PktTraceRec{
               now_us(), PktEvKind::TX_STR, next_seq, cur, plen, cur_ch, -128, 0, 0});
           ++slot_tx_count;
           std::this_thread::sleep_for(std::chrono::microseconds(kTxPaceUs));
+	  
+          fec_tx_len_xor ^= plen;
+          for (size_t b = 0; b < plen; ++b) fec_tx_xor[b] ^= pkt_out[b];
+          ++fec_tx_cnt;
+          if (fec_tx_cnt == kFecK) {
+            uint16_t max_xor = 0;
+            for (size_t b = 0; b < kMaxStreamPayload; ++b) {
+              if (fec_tx_xor[b] != 0) max_xor = uint16_t(b + 1);
+            }
+            std::vector<uint8_t> par(2 + max_xor);
+            par[0] = uint8_t(fec_tx_len_xor & 0xFFu);
+            par[1] = uint8_t((fec_tx_len_xor >> 8) & 0xFFu);
+            if (max_xor > 0) std::memcpy(par.data() + 2, fec_tx_xor.data(), max_xor);
+            send_stream_frame(radio.get(), radio_mtx, my_ta, fec_tx_base,
+                              par.data(), static_cast<uint16_t>(par.size()),
+                              uint16_t(kFecFlag | kFecK));
+            ++slot_tx_count;
+            std::this_thread::sleep_for(std::chrono::microseconds(kTxPaceUs));
+            fec_tx_cnt = 0;
+          }
         }
       }
     } else {
