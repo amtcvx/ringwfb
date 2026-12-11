@@ -487,7 +487,10 @@ int main(int argc, char **argv) {
       const bool epoch_or_gap_reset =
           (prev_a == 0 || prev_ep != m.epoch || (t - prev_lr) >= grace || m.slot < rx_trk.prev_slot);
       bool snap = epoch_or_gap_reset;
-      if (!snap && std::abs(raw_err) > 2500) {
+      if (!snap && std::abs(raw_err) > 6000) {
+        snap = true;
+        rx_trk.outlier_streak = 0;
+      } else if (!snap && std::abs(raw_err) > 2500) {
         ++rx_trk.outlier_streak;
         if (rx_trk.outlier_streak >= 2) {
           snap = true;
@@ -624,7 +627,7 @@ int main(int argc, char **argv) {
       if (master && !sent && is_hb_slot) {
         const uint32_t hb_phase = compute_phase(now_us(), org, cur, master, skew_ppm);
         sent = true;
-        if (hb_phase <= kSlotUs - 3000) {
+        if (hb_phase <= 3500) {
           ++hb_seq;
           send_beacon(radio.get(), radio_mtx, my_ta, epoch, cur, hb_phase, hb_seq);
           std::fprintf(
