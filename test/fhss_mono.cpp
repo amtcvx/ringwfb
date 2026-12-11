@@ -63,6 +63,8 @@ constexpr uint16_t kUdpRxPort = 5000;
 constexpr uint16_t kUdpTxPort = 5001;
 constexpr uint64_t kSeed = 0x0123456789abcdefULL, kSlotUs = 12000;
 constexpr uint32_t kTxGuardUs = 2500;
+constexpr uint32_t kTxStartDelayUs = 800;
+constexpr int64_t kSlaveHopLeadUs = 300;
 constexpr const char *kDefaultTxMode = "MCS2/20/STBC/SGI";
 constexpr double kMaxSkewPpm = 120.0;
 std::atomic<bool> g_stop{false};
@@ -588,7 +590,8 @@ int main(int argc, char **argv) {
     if (locked) {
       const int64_t raw_dt = std::max<int64_t>(0, t - org);
       const int64_t sync_dt = master ? raw_dt : wall_to_sync_elapsed_us(raw_dt, skew_ppm);
-      const uint64_t slot = uint64_t(std::max<int64_t>(0, sync_dt)) / kSlotUs;
+      const int64_t hop_dt = master ? sync_dt : (sync_dt + kSlaveHopLeadUs);
+      const uint64_t slot = uint64_t(std::max<int64_t>(0, hop_dt)) / kSlotUs;
 
       if (cur == UINT64_MAX || slot > cur) {
         const uint64_t prev_slot = cur;
@@ -630,6 +633,7 @@ int main(int argc, char **argv) {
       const uint32_t tx_phase_limit = uint32_t(kSlotUs - kTxGuardUs);
       while (master && slot_tx_count < kMaxPacketsPerSlot) {
         const uint32_t cur_phase = compute_phase(now_us(), org, cur, master, skew_ppm);
+        if (cur_phase < kTxStartDelayUs) break;
         if (cur_phase >= tx_phase_limit) break;
         std::vector<uint8_t> pkt_out;
         {
