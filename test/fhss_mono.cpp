@@ -1,11 +1,27 @@
 /*
-g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/build/libdevourer.a $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_mono
+g++ -std=c++20 -O3 -march=native fhss_mono_2.cpp -I../devourer/src ../devourer/build/libdevourer.a $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_mono
 
 ./fhss_mono master 5 tx.jsonl
 ./fhss_mono slave 5 rx.jsonl
 
 ./fhss_mono master 2.4 tx.jsonl
 ./fhss_mono slave 2.4 rx.jsonl
+
+gst-launch-1.0 \
+  videotestsrc is-live=true ! \
+  video/x-raw,format=I420,width=1280,height=720,framerate=30/1 ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=3000 key-int-max=30 \
+    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=3000:vbv-bufsize=450" ! \
+  rtph265pay config-interval=1 mtu=1400 ! \
+  udpsink host=127.0.0.1 port=5000 sync=false async=false
+
+gst-launch-1.0 \
+  udpsrc port=5001 caps="application/x-rtp,media=video,encoding-name=H265,clock-rate=90000" ! \
+  rtph265depay ! \
+  h265parse ! \
+  avdec_h265 ! \
+  videoconvert ! \
+  autovideosink sync=false
 */
 
 #include <algorithm>
@@ -17,12 +33,17 @@ g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/bui
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <thread>
 #include <vector>
+#include <arpa/inet.h>
 #include <libusb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include "DeviceConfig.h"
 #include "IRadio.h"
 #include "RadiotapBuilder.h"
@@ -34,6 +55,11 @@ g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/bui
 
 namespace {
 constexpr uint32_t kMagic = 0x484F5031u;
+constexpr uint32_t kStreamMagic = 0x53545231u;  // 'STR1'
+constexpr size_t kMaxStreamPayload = 2048;
+constexpr size_t kMaxTxQueue = 1024;
+constexpr uint16_t kUdpRxPort = 5000;
+constexpr uint16_t kUdpTxPort = 5001;
 constexpr uint64_t kSeed = 0x0123456789abcdefULL, kSlotUs = 12000;
 std::atomic<bool> g_stop{false};
 
@@ -44,6 +70,57 @@ struct Marker {
   uint64_t hb_seq;
 };
 static_assert(sizeof(Marker) == 32);
+
+struct StreamHdr {
+  uint64_t seq;
+  uint32_t magic;
+  uint16_t len;
+  uint16_t reserved;
+};
+static_assert(sizeof(StreamHdr) == 16);
+
+struct UdpSock {
+  int fd = -1;
+  sockaddr_in addr{};
+
+  bool open_bind(uint16_t port) {
+    fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return false;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+      ::close(fd);
+      fd = -1;
+      return false;
+    }
+    timeval tv{0, 100000};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    return true;
+  }
+
+  bool open_send(const char* ip, uint16_t port) {
+    fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return false;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (::inet_pton(AF_INET, ip, &addr.sin_addr) <= 0) {
+      ::close(fd);
+      fd = -1;
+      return false;
+    }
+    return true;
+  }
+
+  void close_sock() {
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
+    }
+  }
+};
 
 struct TraceRec {
   int64_t t_us;
@@ -134,6 +211,27 @@ void send_beacon(IRadio *r, std::mutex &rmtx, const uint8_t ta[6],
   std::lock_guard<std::mutex> lk(rmtx);
   if (r) r->send_packet(f.data(), f.size());
 }
+
+void send_stream_frame(IRadio *r, std::mutex &rmtx, const uint8_t ta[6],
+                       uint64_t seq, const uint8_t *payload, uint16_t len) {
+  if (!payload || len == 0 || len > kMaxStreamPayload) return;
+  static constexpr uint8_t kRtap[] = {0, 0, 10, 0, 0, 0x80, 0, 0, 0x08, 0};
+  uint8_t hdr[24] = {0x08, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+  std::memcpy(hdr + 10, ta, 6);
+  std::memcpy(hdr + 16, ta, 6);
+
+  StreamHdr sh{seq, kStreamMagic, len, 0};
+  std::vector<uint8_t> f;
+  f.reserve(sizeof(kRtap) + sizeof(hdr) + sizeof(sh) + len);
+  f.insert(f.end(), kRtap, kRtap + sizeof(kRtap));
+  f.insert(f.end(), hdr, hdr + sizeof(hdr));
+  auto *sp = reinterpret_cast<const uint8_t *>(&sh);
+  f.insert(f.end(), sp, sp + sizeof(sh));
+  f.insert(f.end(), payload, payload + len);
+
+  std::lock_guard<std::mutex> lk(rmtx);
+  if (r) r->send_packet(f.data(), f.size());
+}
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -176,6 +274,19 @@ int main(int argc, char **argv) {
     radio->SetTxMode(devourer::parse_tx_mode_str("MCS0/20/STBC/SGI"));
   }
 
+  std::mutex tx_q_mtx;
+  std::deque<std::vector<uint8_t>> tx_udp_q;
+  UdpSock udp_in, udp_out;
+  if (master) {
+    if (!udp_in.open_bind(kUdpRxPort)) {
+      std::fprintf(stderr, "bind UDP %u failed\n", kUdpRxPort);
+    }
+  } else {
+    if (!udp_out.open_send("127.0.0.1", kUdpTxPort)) {
+      std::fprintf(stderr, "open UDP %u failed\n", kUdpTxPort);
+    }
+  }
+
   const int64_t grace = int64_t(((band24 ? 4 : 3) * silent + 2) * kSlotUs),
                 dwell = int64_t(chs.size() * silent * kSlotUs * 11 / 10);
 
@@ -191,6 +302,19 @@ int main(int argc, char **argv) {
     int64_t prev_obs = 0;
     int64_t prev_t = 0;
   } rx_trk;
+
+  std::thread udp_tx_thread([&] {
+    if (!master || udp_in.fd < 0) return;
+    std::vector<uint8_t> buf(kMaxStreamPayload);
+    while (!g_stop.load(std::memory_order_acquire)) {
+      const ssize_t n = ::recv(udp_in.fd, buf.data(), buf.size(), 0);
+      if (n > 0) {
+        std::lock_guard<std::mutex> lk(tx_q_mtx);
+        if (tx_udp_q.size() >= kMaxTxQueue) tx_udp_q.pop_front();
+        tx_udp_q.emplace_back(buf.begin(), buf.begin() + n);
+      }
+    }
+  });
 
   std::thread pump([&] {
     while (!g_stop.load(std::memory_order_acquire)) {
@@ -210,11 +334,31 @@ int main(int argc, char **argv) {
       if (master || pkt.RxAtrib.pkt_rpt_type != RX_PACKET_TYPE::NORMAL_RX ||
           pkt.RxAtrib.crc_err || pkt.RxAtrib.icv_err) return;
       const size_t fcs = pkt.RxAtrib.fcs_present ? 4 : 0;
-      if (pkt.Data.size() < 24 + sizeof(Marker) + fcs ||
+      if (pkt.Data.size() < 24 + fcs ||
           std::memcmp(pkt.Data.data() + 10, peer_ta, 6) != 0) return;
 
+      const uint8_t *body = pkt.Data.data() + 24;
+      const size_t body_len = pkt.Data.size() - 24 - fcs;
+
+      if (body_len >= sizeof(StreamHdr)) {
+        StreamHdr sh{};
+        std::memcpy(&sh, body, sizeof(sh));
+        if (sh.magic == kStreamMagic &&
+            sh.len > 0 &&
+            sh.len <= kMaxStreamPayload &&
+            body_len == sizeof(sh) + sh.len) {
+          if (udp_out.fd >= 0) {
+            ::sendto(udp_out.fd, body + sizeof(sh), sh.len, 0,
+                     reinterpret_cast<const sockaddr *>(&udp_out.addr),
+                     sizeof(udp_out.addr));
+          }
+          return;
+        }
+      }
+
+      if (body_len < sizeof(Marker)) return;
       Marker m{};
-      std::memcpy(&m, pkt.Data.data() + pkt.Data.size() - fcs - sizeof(Marker), sizeof(m));
+      std::memcpy(&m, body + body_len - sizeof(Marker), sizeof(m));
       if (m.magic != kMagic || m.phase >= kSlotUs || m.tag != tag_of(m)) return;
 
       const int64_t t = now_us();
@@ -270,7 +414,8 @@ int main(int argc, char **argv) {
   const uint32_t epoch = uint32_t(t0);
   uint64_t cur = UINT64_MAX;
   uint64_t hb_seq = 0;
-  bool sent = false, was_locked = false;
+  uint64_t stream_seq = 0;
+  bool sent = false, stream_sent = false, was_locked = false;
   size_t rvi = 0;
   int64_t next_rv = 0, next_flush = t0 + 500000;
 
@@ -295,6 +440,7 @@ int main(int argc, char **argv) {
         const uint64_t prev_slot = cur;
         cur = slot;
         sent = false;
+        stream_sent = false;
         const uint8_t ch = slot_ch(cur, chs);
         const int64_t rt0 = now_us();
         {
@@ -312,6 +458,23 @@ int main(int argc, char **argv) {
             (long long)t, (unsigned long long)cur, ch, (long long)(now_us() - rt0),
             (unsigned long long)skipped);
       }
+
+      if (master && !stream_sent) {
+        std::vector<uint8_t> pkt_out;
+        {
+          std::lock_guard<std::mutex> lk(tx_q_mtx);
+          if (!tx_udp_q.empty()) {
+            pkt_out = std::move(tx_udp_q.front());
+            tx_udp_q.pop_front();
+          }
+        }
+        if (!pkt_out.empty()) {
+          send_stream_frame(radio.get(), radio_mtx, my_ta, ++stream_seq,
+                            pkt_out.data(), static_cast<uint16_t>(pkt_out.size()));
+          stream_sent = true;
+        }
+      }
+
       const uint32_t phase = uint32_t(std::clamp<int64_t>(
           now_us() - org - int64_t(cur * kSlotUs), 0, int64_t(kSlotUs - 1)));
       if (master && !sent && (cur % silent) == 0 && phase >= kSlotUs / 3) {
@@ -351,8 +514,11 @@ int main(int argc, char **argv) {
     std::lock_guard<std::mutex> lk(radio_mtx);
     radio->StopRxLoop();
   }
+  udp_tx_thread.join();
   rx.join();
   pump.join();
+  udp_in.close_sock();
+  udp_out.close_sock();
   rx_trace.drain(tr);
   std::fflush(tr);
   std::fclose(tr);
