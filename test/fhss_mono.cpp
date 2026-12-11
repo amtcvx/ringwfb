@@ -1,5 +1,5 @@
 /*
-g++ -std=c++20 -O3 -march=native fhss_mono_2.cpp -I../devourer/src ../devourer/build/libdevourer.a $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_mono
+g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/build/libdevourer.a $(pkg-config --cflags --libs libusb-1.0) -lpthread -o fhss_mono
 
 ./fhss_mono master 5 tx.jsonl
 ./fhss_mono slave 5 rx.jsonl
