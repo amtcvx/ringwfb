@@ -57,10 +57,12 @@ namespace {
 constexpr uint32_t kMagic = 0x484F5031u;
 constexpr uint32_t kStreamMagic = 0x53545231u;  // 'STR1'
 constexpr size_t kMaxStreamPayload = 2048;
-constexpr size_t kMaxTxQueue = 1024;
+constexpr size_t kMaxTxQueue = 2048;
+constexpr size_t kMaxPacketsPerSlot = 8;
 constexpr uint16_t kUdpRxPort = 5000;
 constexpr uint16_t kUdpTxPort = 5001;
 constexpr uint64_t kSeed = 0x0123456789abcdefULL, kSlotUs = 12000;
+constexpr double kMaxSkewPpm = 500.0;
 std::atomic<bool> g_stop{false};
 
 struct Marker {
@@ -95,7 +97,7 @@ struct UdpSock {
       fd = -1;
       return false;
     }
-    timeval tv{0, 100000};
+    timeval tv{0, 50000};  // 50ms timeout so shutdown is prompt
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     return true;
   }
@@ -196,6 +198,15 @@ uint8_t slot_ch(uint64_t slot, const std::vector<uint8_t> &chs) {
   return chs[size_t(mix64(slot ^ kSeed) % chs.size())];
 }
 
+// Convert wall time delta dt_us into clock-skew-adjusted elapsed time
+inline double skew_scale(double skew_ppm) {
+  return 1.0 + (skew_ppm * 1e-6);
+}
+
+inline int64_t wall_to_sync_elapsed_us(int64_t dt_us, double skew_ppm) {
+  return static_cast<int64_t>(std::llround(double(dt_us) * skew_scale(skew_ppm)));
+}
+
 void send_beacon(IRadio *r, std::mutex &rmtx, const uint8_t ta[6],
                  uint32_t epoch, uint64_t slot, uint32_t phase, uint64_t hb_seq) {
   static constexpr uint8_t kRtap[] = {0, 0, 10, 0, 0, 0x80, 0, 0, 0x08, 0};
@@ -287,10 +298,12 @@ int main(int argc, char **argv) {
     }
   }
 
-  const int64_t grace = int64_t(((band24 ? 4 : 3) * silent + 2) * kSlotUs),
-                dwell = int64_t(chs.size() * silent * kSlotUs * 11 / 10);
+  const int64_t grace = int64_t(((band24 ? 5 : 4) * silent + 2) * kSlotUs),
+                dwell = int64_t(chs.size() * silent * kSlotUs);
 
+  // Shared sync state: anchor (origin offset in us), skew_ppm_x1000 (fixed-point * 1000), last_rx
   std::atomic<int64_t> anchor{0}, last_rx{0};
+  std::atomic<int64_t> skew_ppm_milli{0};
   std::atomic<uint32_t> peer_ep{0};
   TraceRing rx_trace;
 
@@ -301,6 +314,9 @@ int main(int argc, char **argv) {
     uint64_t prev_hb_seq = 0;
     int64_t prev_obs = 0;
     int64_t prev_t = 0;
+    double skew_ppm = 0.0;
+    double filtered_drift_ppm = 0.0;
+    int outlier_streak = 0;
   } rx_trk;
 
   std::thread udp_tx_thread([&] {
@@ -318,7 +334,7 @@ int main(int argc, char **argv) {
 
   std::thread pump([&] {
     while (!g_stop.load(std::memory_order_acquire)) {
-      timeval tv{0, 100000};
+      timeval tv{0, 25000};
       std::lock_guard<std::mutex> lk(usb_mtx);
       if (ctx) libusb_handle_events_timeout_completed(ctx, &tv, nullptr);
     }
@@ -367,18 +383,35 @@ int main(int argc, char **argv) {
       const int64_t prev_lr = last_rx.load(std::memory_order_acquire);
       const uint32_t prev_ep = peer_ep.load(std::memory_order_acquire);
 
-      const bool snap = (prev_a == 0 || prev_ep != m.epoch ||
-                         (t - prev_lr) >= grace ||
-                         std::abs(obs - prev_a) > int64_t(kSlotUs));
-      const int64_t err = snap ? 0 : (obs - prev_a);
-      const int64_t next_a = snap ? obs : prev_a + std::clamp<int64_t>(err, -2000, 2000) / 4;
+      // Predict expected origin offset using current skew rate
+      const int64_t dt_since_prev = rx_trk.has_prev ? std::max<int64_t>(1, t - rx_trk.prev_t) : 0;
+      const int64_t expected_obs =
+          (prev_a == 0) ? obs : (prev_a + int64_t(std::llround(double(dt_since_prev) * (rx_trk.skew_ppm * 1e-6))));
+      const int64_t raw_err = (prev_a == 0) ? 0 : (obs - expected_obs);
+
+      // Gate large outliers unless several consecutive outliers occur (epoch change / jump)
+      const bool epoch_or_gap_reset =
+          (prev_a == 0 || prev_ep != m.epoch || (t - prev_lr) >= grace || m.slot < rx_trk.prev_slot);
+      bool snap = epoch_or_gap_reset;
+      if (!snap && std::abs(raw_err) > int64_t(kSlotUs / 2)) {
+        ++rx_trk.outlier_streak;
+        if (rx_trk.outlier_streak >= 3) {
+          snap = true;
+          rx_trk.outlier_streak = 0;
+        }
+      } else {
+        rx_trk.outlier_streak = 0;
+      }
 
       int64_t drift_us = 0;
-      double drift_ppm = 0.0;
+      double inst_drift_ppm = 0.0;
       uint64_t missed_slots = 0;
       uint64_t missed_hb = 0;
 
-      if (!snap && rx_trk.has_prev && rx_trk.prev_epoch == m.epoch && m.slot > rx_trk.prev_slot) {
+      if (snap) {
+        rx_trk.skew_ppm = 0.0;
+        rx_trk.filtered_drift_ppm = 0.0;
+      } else if (rx_trk.has_prev && rx_trk.prev_epoch == m.epoch && m.slot > rx_trk.prev_slot) {
         const uint64_t slot_delta = m.slot - rx_trk.prev_slot;
         missed_slots = slot_delta - 1;
         if (m.hb_seq > rx_trk.prev_hb_seq) {
@@ -386,12 +419,29 @@ int main(int argc, char **argv) {
         } else if (slot_delta >= silent) {
           missed_hb = (slot_delta / silent) - 1;
         }
+
         drift_us = obs - rx_trk.prev_obs;
         const double span_us = double(slot_delta) * double(kSlotUs);
         if (span_us > 0.0) {
-          drift_ppm = (double(drift_us) / span_us) * 1e6;
+          inst_drift_ppm = (double(drift_us) / span_us) * 1e6;
+          // Update proportional + integral skew estimate (bounded to +-500 ppm)
+          const double dt_sec = std::max(1e-3, double(dt_since_prev) * 1e-6);
+          const double err_ppm_sample = (double(raw_err) / std::max(1.0, double(dt_since_prev))) * 1e6;
+          rx_trk.skew_ppm = std::clamp(
+              rx_trk.skew_ppm + 0.15 * err_ppm_sample + 0.02 * err_ppm_sample * dt_sec,
+              -kMaxSkewPpm, kMaxSkewPpm);
+          const double alpha = std::clamp(dt_sec / (dt_sec + 0.5), 0.05, 0.6);
+          rx_trk.filtered_drift_ppm =
+              (1.0 - alpha) * rx_trk.filtered_drift_ppm + alpha * inst_drift_ppm;
         }
       }
+
+      // Smooth phase offset update (PI-style damping, faster when error is moderate, gentle on noise)
+      const int64_t err = snap ? 0 : raw_err;
+      const int64_t step_gain_div = (std::abs(err) > 2500) ? 2 : 4;
+      const int64_t next_a = snap
+          ? obs
+          : (expected_obs + std::clamp<int64_t>(err, -4000, 4000) / step_gain_div);
 
       rx_trk.has_prev = true;
       rx_trk.prev_epoch = m.epoch;
@@ -401,11 +451,16 @@ int main(int argc, char **argv) {
       rx_trk.prev_t = t;
 
       anchor.store(next_a, std::memory_order_release);
+      skew_ppm_milli.store(int64_t(std::llround(rx_trk.skew_ppm * 1000.0)), std::memory_order_release);
       peer_ep.store(m.epoch, std::memory_order_release);
       last_rx.store(t, std::memory_order_release);
 
+      const double reported_ppm = (rx_trk.filtered_drift_ppm != 0.0)
+          ? rx_trk.filtered_drift_ppm
+          : rx_trk.skew_ppm;
+
       rx_trace.push(TraceRec{
-          t, err, drift_us, drift_ppm, m.slot, missed_slots, missed_hb, m.hb_seq,
+          t, err, drift_us, reported_ppm, m.slot, missed_slots, missed_hb, m.hb_seq,
           slot_ch(m.slot, chs), pkt.RxAtrib.rssi[0], pkt.RxAtrib.stbc, pkt.RxAtrib.sgi});
     });
   });
@@ -415,7 +470,8 @@ int main(int argc, char **argv) {
   uint64_t cur = UINT64_MAX;
   uint64_t hb_seq = 0;
   uint64_t stream_seq = 0;
-  bool sent = false, stream_sent = false, was_locked = false;
+  size_t slot_tx_count = 0;
+  bool sent = false, was_locked = false;
   size_t rvi = 0;
   int64_t next_rv = 0, next_flush = t0 + 500000;
 
@@ -424,8 +480,9 @@ int main(int argc, char **argv) {
     const int64_t t = now_us();
     const int64_t lr = last_rx.load(std::memory_order_acquire);
     const int64_t an = anchor.load(std::memory_order_acquire);
+    const double skew_ppm = double(skew_ppm_milli.load(std::memory_order_acquire)) / 1000.0;
     const int64_t org = master ? t0 : an;
-    const bool locked = master || (lr > 0 && t - lr < grace && t >= an);
+    const bool locked = master || (lr > 0 && (t - lr) < grace && an != 0);
 
     if (locked != was_locked) {
       was_locked = locked;
@@ -435,12 +492,15 @@ int main(int argc, char **argv) {
     }
 
     if (locked) {
-      const uint64_t slot = uint64_t(std::max<int64_t>(0, t - org)) / kSlotUs;
+      const int64_t raw_dt = std::max<int64_t>(0, t - org);
+      const int64_t sync_dt = master ? raw_dt : wall_to_sync_elapsed_us(raw_dt, skew_ppm);
+      const uint64_t slot = uint64_t(std::max<int64_t>(0, sync_dt)) / kSlotUs;
+
       if (cur == UINT64_MAX || slot > cur) {
         const uint64_t prev_slot = cur;
         cur = slot;
         sent = false;
-        stream_sent = false;
+        slot_tx_count = 0;
         const uint8_t ch = slot_ch(cur, chs);
         const int64_t rt0 = now_us();
         {
@@ -459,25 +519,31 @@ int main(int argc, char **argv) {
             (unsigned long long)skipped);
       }
 
-      if (master && !stream_sent) {
+      const int64_t now_dt = std::max<int64_t>(0, now_us() - org);
+      const int64_t now_sync_dt = master ? now_dt : wall_to_sync_elapsed_us(now_dt, skew_ppm);
+      const uint32_t phase = uint32_t(std::clamp<int64_t>(
+          now_sync_dt - int64_t(cur * kSlotUs), 0, int64_t(kSlotUs - 1)));
+
+      const bool is_hb_slot = ((cur % silent) == 0);
+      const uint32_t tx_phase_limit = is_hb_slot ? (kSlotUs / 3) : ((kSlotUs * 3) / 4);
+
+      // Drain queued stream packets up to per-slot budget before beacon window
+      while (master && slot_tx_count < kMaxPacketsPerSlot && phase < tx_phase_limit) {
         std::vector<uint8_t> pkt_out;
         {
           std::lock_guard<std::mutex> lk(tx_q_mtx);
-          if (!tx_udp_q.empty()) {
-            pkt_out = std::move(tx_udp_q.front());
-            tx_udp_q.pop_front();
-          }
+          if (tx_udp_q.empty()) break;
+          pkt_out = std::move(tx_udp_q.front());
+          tx_udp_q.pop_front();
         }
         if (!pkt_out.empty()) {
           send_stream_frame(radio.get(), radio_mtx, my_ta, ++stream_seq,
                             pkt_out.data(), static_cast<uint16_t>(pkt_out.size()));
-          stream_sent = true;
+          ++slot_tx_count;
         }
       }
 
-      const uint32_t phase = uint32_t(std::clamp<int64_t>(
-          now_us() - org - int64_t(cur * kSlotUs), 0, int64_t(kSlotUs - 1)));
-      if (master && !sent && (cur % silent) == 0 && phase >= kSlotUs / 3) {
+      if (master && !sent && is_hb_slot && phase >= kSlotUs / 3) {
         ++hb_seq;
         send_beacon(radio.get(), radio_mtx, my_ta, epoch, cur, phase, hb_seq);
         sent = true;
@@ -505,7 +571,7 @@ int main(int argc, char **argv) {
       std::fflush(tr);
       next_flush = t + 500000;
     }
-    std::this_thread::sleep_for(std::chrono::microseconds(500));
+    std::this_thread::sleep_for(std::chrono::microseconds(250));
   }
 
   g_stop.store(true, std::memory_order_release);
