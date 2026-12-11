@@ -10,8 +10,8 @@ g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/bui
 gst-launch-1.0 \
   videotestsrc is-live=true ! \
   video/x-raw,format=I420,width=1280,height=720,framerate=30/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=3000 key-int-max=15 \
-    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=3300:vbv-bufsize=450" ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=2200 key-int-max=15 \
+    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:intra-refresh=1:vbv-maxrate=2400:vbv-bufsize=350" ! \
   rtph265pay config-interval=1 mtu=1200 ! \
   udpsink host=127.0.0.1 port=5000 sync=false async=false
 
@@ -64,6 +64,7 @@ constexpr uint16_t kUdpTxPort = 5001;
 constexpr uint64_t kSeed = 0x0123456789abcdefULL, kSlotUs = 12000;
 constexpr uint32_t kTxGuardUs = 2500;
 constexpr uint32_t kTxStartDelayUs = 800;
+constexpr uint32_t kTxPaceUs = 250;
 constexpr int64_t kSlaveHopLeadUs = 300;
 constexpr const char *kDefaultTxMode = "MCS2/20/STBC/SGI";
 constexpr double kMaxSkewPpm = 120.0;
@@ -332,7 +333,7 @@ int main(int argc, char **argv) {
   const uint8_t my_ta[6] = {0x02, 0x42, 0x75, 0x05, 0xd6, uint8_t(master ? 1 : 2)};
   const uint8_t peer_ta[6] = {0x02, 0x42, 0x75, 0x05, 0xd6, uint8_t(master ? 2 : 1)};
   const std::vector<uint8_t> chs = band24
-      ? std::vector<uint8_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}
+      ? std::vector<uint8_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}
       : std::vector<uint8_t>{36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112,
                              116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165};
   const std::vector<uint8_t> rv = band24 ? std::vector<uint8_t>{1, 6, 11}
@@ -651,6 +652,7 @@ int main(int argc, char **argv) {
           pkt_trace.push(PktTraceRec{
               now_us(), PktEvKind::TX_STR, next_seq, cur, plen, cur_ch, -128, 0, 0});
           ++slot_tx_count;
+          std::this_thread::sleep_for(std::chrono::microseconds(kTxPaceUs));
         }
       }
     } else {
