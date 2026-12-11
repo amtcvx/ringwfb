@@ -10,9 +10,9 @@ g++ -std=c++20 -O3 -march=native fhss_mono.cpp -I../devourer/src ../devourer/bui
 gst-launch-1.0 \
   videotestsrc is-live=true ! \
   video/x-raw,format=I420,width=1280,height=720,framerate=30/1 ! \
-  x265enc tune=zerolatency speed-preset=ultrafast bitrate=3000 key-int-max=30 \
-    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=3000:vbv-bufsize=450" ! \
-  rtph265pay config-interval=1 mtu=1400 ! \
+  x265enc tune=zerolatency speed-preset=ultrafast bitrate=3000 key-int-max=15 \
+    option-string="open-gop=0:scenecut=0:bframes=0:repeat-headers=1:vbv-maxrate=3300:vbv-bufsize=450" ! \
+  rtph265pay config-interval=1 mtu=1200 ! \
   udpsink host=127.0.0.1 port=5000 sync=false async=false
 
 gst-launch-1.0 \
@@ -57,11 +57,13 @@ namespace {
 constexpr uint32_t kMagic = 0x484F5031u;
 constexpr uint32_t kStreamMagic = 0x53545231u;  // 'STR1'
 constexpr size_t kMaxStreamPayload = 2048;
-constexpr size_t kMaxTxQueue = 2048;
+constexpr size_t kMaxTxQueue = 128;
 constexpr size_t kMaxPacketsPerSlot = 6;
 constexpr uint16_t kUdpRxPort = 5000;
 constexpr uint16_t kUdpTxPort = 5001;
 constexpr uint64_t kSeed = 0x0123456789abcdefULL, kSlotUs = 12000;
+constexpr uint32_t kTxGuardUs = 2500;
+constexpr const char *kDefaultTxMode = "MCS2/20/STBC/SGI";
 constexpr double kMaxSkewPpm = 500.0;
 std::atomic<bool> g_stop{false};
 
@@ -268,6 +270,14 @@ inline int64_t wall_to_sync_elapsed_us(int64_t dt_us, double skew_ppm) {
   return static_cast<int64_t>(std::llround(double(dt_us) * skew_scale(skew_ppm)));
 }
 
+inline uint32_t compute_phase(int64_t t_us, int64_t org_us, uint64_t slot,
+                              bool master, double skew_ppm) {
+  const int64_t dt = std::max<int64_t>(0, t_us - org_us);
+  const int64_t sync_dt = master ? dt : wall_to_sync_elapsed_us(dt, skew_ppm);
+  return uint32_t(std::clamp<int64_t>(
+      sync_dt - int64_t(slot * kSlotUs), 0, int64_t(kSlotUs - 1)));
+}
+
 void send_beacon(IRadio *r, std::mutex &rmtx, const uint8_t ta[6],
                  uint32_t epoch, uint64_t slot, uint32_t phase, uint64_t hb_seq) {
   static constexpr uint8_t kRtap[] = {0, 0, 10, 0, 0, 0x80, 0, 0, 0x08, 0};
@@ -315,6 +325,7 @@ int main(int argc, char **argv) {
   if (argc > 2 && !band24 && std::strcmp(argv[2], "5") != 0) return 2;
   FILE *tr = std::fopen(argc > 3 ? argv[3] : "fhss.jsonl", "w");
   if (!tr) return 1;
+  const char *tx_mode_str = (argc > 4 && argv[4][0] != '\0') ? argv[4] : kDefaultTxMode;
 
   const uint8_t my_ta[6] = {0x02, 0x42, 0x75, 0x05, 0xd6, uint8_t(master ? 1 : 2)};
   const uint8_t peer_ta[6] = {0x02, 0x42, 0x75, 0x05, 0xd6, uint8_t(master ? 2 : 1)};
@@ -344,11 +355,12 @@ int main(int argc, char **argv) {
     std::lock_guard<std::mutex> lk(radio_mtx);
     radio->InitWrite(SelectedChannel{.Channel = rv[0], .ChannelOffset = 0, .ChannelWidth = CHANNEL_WIDTH_20, .Band = 0});
     if (master) radio->SetCcaMode(true);
-    radio->SetTxMode(devourer::parse_tx_mode_str("MCS0/20/STBC/SGI"));
+    radio->SetTxMode(devourer::parse_tx_mode_str(tx_mode_str));
   }
 
   std::mutex tx_q_mtx;
   std::deque<std::vector<uint8_t>> tx_udp_q;
+  std::atomic<uint64_t> udp_q_dropped{0};
   UdpSock udp_in, udp_out;
   if (master) {
     if (!udp_in.open_bind(kUdpRxPort)) {
@@ -388,7 +400,10 @@ int main(int argc, char **argv) {
       const ssize_t n = ::recv(udp_in.fd, buf.data(), buf.size(), 0);
       if (n > 0) {
         std::lock_guard<std::mutex> lk(tx_q_mtx);
-        if (tx_udp_q.size() >= kMaxTxQueue) tx_udp_q.pop_front();
+        if (tx_udp_q.size() >= kMaxTxQueue) {
+          tx_udp_q.pop_front();
+          udp_q_dropped.fetch_add(1, std::memory_order_relaxed);
+        }
         tx_udp_q.emplace_back(buf.begin(), buf.begin() + n);
       }
     }
@@ -549,6 +564,11 @@ int main(int argc, char **argv) {
   while (!g_stop.load(std::memory_order_acquire)) {
     rx_trace.drain(tr);
     pkt_trace.drain(tr);
+    const uint64_t q_lost = udp_q_dropped.exchange(0, std::memory_order_acq_rel);
+    if (q_lost > 0) {
+      std::fprintf(tr, "{\"t_us\":%lld,\"ev\":\"udp_drop\",\"dropped\":%llu}\n",
+                   (long long)now_us(), (unsigned long long)q_lost);
+    }
     const int64_t t = now_us();
     const int64_t lr = last_rx.load(std::memory_order_acquire);
     const int64_t an = anchor.load(std::memory_order_acquire);
@@ -591,15 +611,22 @@ int main(int argc, char **argv) {
             (unsigned long long)skipped);
       }
 
-      const int64_t now_dt = std::max<int64_t>(0, now_us() - org);
-      const int64_t now_sync_dt = master ? now_dt : wall_to_sync_elapsed_us(now_dt, skew_ppm);
-      const uint32_t phase = uint32_t(std::clamp<int64_t>(
-          now_sync_dt - int64_t(cur * kSlotUs), 0, int64_t(kSlotUs - 1)));
-
       const bool is_hb_slot = ((cur % silent) == 0);
-      const uint32_t tx_phase_limit = is_hb_slot ? (kSlotUs / 4) : ((kSlotUs * 2) / 3);
+      if (master && !sent && is_hb_slot) {
+        const uint32_t hb_phase = compute_phase(now_us(), org, cur, master, skew_ppm);
+        ++hb_seq;
+        send_beacon(radio.get(), radio_mtx, my_ta, epoch, cur, hb_phase, hb_seq);
+        sent = true;
+        std::fprintf(
+            tr,
+            "{\"t_us\":%lld,\"ev\":\"hb\",\"slot\":%llu,\"phase\":%u,\"hb_seq\":%llu}\n",
+            (long long)now_us(), (unsigned long long)cur, hb_phase, (unsigned long long)hb_seq);
+      }
 
-      while (master && slot_tx_count < kMaxPacketsPerSlot && phase < tx_phase_limit) {
+      const uint32_t tx_phase_limit = uint32_t(kSlotUs - kTxGuardUs);
+      while (master && slot_tx_count < kMaxPacketsPerSlot) {
+        const uint32_t cur_phase = compute_phase(now_us(), org, cur, master, skew_ppm);
+        if (cur_phase >= tx_phase_limit) break;
         std::vector<uint8_t> pkt_out;
         {
           std::lock_guard<std::mutex> lk(tx_q_mtx);
@@ -617,16 +644,6 @@ int main(int argc, char **argv) {
               now_us(), PktEvKind::TX_STR, next_seq, cur, plen, cur_ch, -128, 0, 0});
           ++slot_tx_count;
         }
-      }
-
-      if (master && !sent && is_hb_slot && phase >= kSlotUs / 3) {
-        ++hb_seq;
-        send_beacon(radio.get(), radio_mtx, my_ta, epoch, cur, phase, hb_seq);
-        sent = true;
-        std::fprintf(
-            tr,
-            "{\"t_us\":%lld,\"ev\":\"hb\",\"slot\":%llu,\"phase\":%u,\"hb_seq\":%llu}\n",
-            (long long)now_us(), (unsigned long long)cur, phase, (unsigned long long)hb_seq);
       }
     } else {
       cur = UINT64_MAX;
