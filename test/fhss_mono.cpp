@@ -62,11 +62,11 @@ constexpr uint32_t kMagic = 0x484F5031u;
 constexpr uint32_t kStreamMagic = 0x53545231u;  // 'STR1'
 constexpr size_t kMaxStreamPayload = 2048;
 constexpr size_t kMaxTxQueue = 128;
-constexpr size_t kMaxPacketsPerSlot = 5;
+constexpr size_t kMaxPacketsPerSlot = 8;
 constexpr uint16_t kUdpRxPort = 5000;
 constexpr uint16_t kUdpTxPort = 5001;
-constexpr uint64_t kSeed = 0x0123456789abcdefULL, kSlotUs = 12000;
-constexpr uint32_t kTxGuardUs = 3200;
+constexpr uint64_t kSeed = 0x0123456789abcdefULL, kSlotUs = 20000;
+constexpr uint32_t kTxGuardUs = 3500;
 constexpr uint32_t kTxStartDelayUs = 800;
 constexpr uint32_t kTxPaceUs = 550;
 constexpr int64_t kSlaveHopLeadUs = 0;
