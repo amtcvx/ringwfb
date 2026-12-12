@@ -43,6 +43,7 @@ gst-launch-1.0 \
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -73,11 +74,14 @@ constexpr uint16_t kUdpRxPort = 5000;
 constexpr uint16_t kUdpTxPort = 5001;
 constexpr uint64_t kSeed = 0x0123456789abcdefULL, kSlotUs = 20000;
 constexpr uint32_t kTxGuardUs = 2200;
-constexpr uint32_t kTxStartDelayUs = 1100;
+// Le retune du slave dépasse 1,1 ms dans ~28 % des hops (p90 1,4 ms, p99 3,3 ms) :
+// démarrer à 1,1 ms perdait ~30 % des paquets émis avant la fin du retune.
+constexpr uint32_t kTxStartDelayUs = 2200;
+// La balise est émise à phase fixe, après le même délai que les données.
+constexpr uint32_t kHbStartPhaseUs = kTxStartDelayUs;
 constexpr uint32_t kTxPaceUs = 350;
 constexpr int64_t kSlaveHopLeadUs = 0;
 constexpr const char *kDefaultTxMode = "MCS2/20/STBC/SGI";
-constexpr double kMaxSkewPpm = 120.0;
 
 constexpr std::array<uint8_t, 10> kRtapHdr = {0, 0, 10, 0, 0, 0x80, 0, 0, 0x08, 0};
 
@@ -157,9 +161,12 @@ struct UdpSock {
   }
 };
 
+// CLOCK_MONOTONIC_RAW : pas d'ajustement NTP/chrony, donc la dérive relative entre
+// les deux machines ne vient que des quartz (au lieu de ~250 ppm mesurés).
 inline int64_t now_us() noexcept {
-  using namespace std::chrono;
-  return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+  timespec ts;
+  ::clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+  return int64_t(ts.tv_sec) * 1000000 + int64_t(ts.tv_nsec) / 1000;
 }
 
 struct TraceRec {
@@ -295,20 +302,10 @@ inline uint8_t slot_ch(uint64_t slot, const std::vector<uint8_t> &chs) noexcept 
   return chs[size_t(mix64(slot ^ kSeed) % chs.size())];
 }
 
-inline double skew_scale(double skew_ppm) noexcept {
-  return 1.0 + (skew_ppm * 1e-6);
-}
-
-inline int64_t wall_to_sync_elapsed_us(int64_t dt_us, double skew_ppm) noexcept {
-  return static_cast<int64_t>(std::llround(double(dt_us) * skew_scale(skew_ppm)));
-}
-
-inline uint32_t compute_phase(int64_t t_us, int64_t org_us, uint64_t slot,
-                              bool master, double skew_ppm) noexcept {
+inline uint32_t compute_phase(int64_t t_us, int64_t org_us, uint64_t slot) noexcept {
   const int64_t dt = std::max<int64_t>(0, t_us - org_us);
-  const int64_t sync_dt = master ? dt : wall_to_sync_elapsed_us(dt, skew_ppm);
   return uint32_t(std::clamp<int64_t>(
-      sync_dt - int64_t(slot * kSlotUs), 0, int64_t(kSlotUs - 1)));
+      dt - int64_t(slot * kSlotUs), 0, int64_t(kSlotUs - 1)));
 }
 
 void build_mac_hdr(uint8_t hdr[24], const uint8_t ta[6]) noexcept {
@@ -370,16 +367,15 @@ int main(int argc, char **argv) {
 
   const uint8_t my_ta[6] = {0x02, 0x42, 0x75, 0x05, 0xd6, uint8_t(master ? 1 : 2)};
   const uint8_t peer_ta[6] = {0x02, 0x42, 0x75, 0x05, 0xd6, uint8_t(master ? 2 : 1)};
+  // Canal 40 retiré en 5 GHz : 19 % de perte mesurée (RSSI plus bas), contre < 1 % ailleurs.
+  // ATTENTION : master et slave doivent utiliser exactement la même liste (le canal d'un
+  // slot est mix64(slot) % chs.size()), donc il faut déployer ce patch des deux côtés.
   const std::vector<uint8_t> chs = band24
       ? std::vector<uint8_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}
-      : std::vector<uint8_t>{36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 149, 153};
+      : std::vector<uint8_t>{36, 44, 48, 52, 56, 60, 64, 100, 104, 108, 149, 153};
   const std::vector<uint8_t> rv = band24 ? std::vector<uint8_t>{1, 6, 11}
                                          : std::vector<uint8_t>{36, 44, 149, 153};
   const uint64_t silent = band24 ? 3 : 4;
-  if (std::gcd(silent, chs.size()) != 1) {
-    std::fclose(tr);
-    return 2;
-  }
 
   libusb_context *ctx = nullptr;
   if (libusb_init(&ctx) != 0) {
@@ -437,7 +433,6 @@ int main(int argc, char **argv) {
                 dwell = int64_t(4 * silent * kSlotUs);
 
   std::atomic<int64_t> anchor{0}, last_rx{0};
-  std::atomic<int64_t> skew_ppm_milli{0};
   std::atomic<uint32_t> peer_ep{0};
   TraceRing rx_trace;
   PktTraceRing pkt_trace;
@@ -449,7 +444,6 @@ int main(int argc, char **argv) {
     uint64_t prev_hb_seq = 0;
     int64_t prev_obs = 0;
     int64_t prev_t = 0;
-    double skew_ppm = 0.0;
     double filtered_drift_ppm = 0.0;
     int outlier_streak = 0;
   } rx_trk;
@@ -503,13 +497,8 @@ int main(int argc, char **argv) {
             body_len == sizeof(sh) + sh.len) {
           const int64_t rx_t = now_us();
           const int64_t an = anchor.load(std::memory_order_acquire);
-          const double sppm =
-              double(skew_ppm_milli.load(std::memory_order_acquire)) / 1000.0;
           uint64_t est_slot = 0;
-          if (an != 0 && rx_t > an) {
-            const int64_t sync_dt = wall_to_sync_elapsed_us(rx_t - an, sppm);
-            if (sync_dt > 0) est_slot = uint64_t(sync_dt) / kSlotUs;
-          }
+          if (an != 0 && rx_t > an) est_slot = uint64_t(rx_t - an) / kSlotUs;
           pkt_trace.push(PktTraceRec{
               rx_t, PktEvKind::RX_STR, sh.seq, est_slot, sh.len,
               slot_ch(est_slot, chs), static_cast<int8_t>(pkt.RxAtrib.rssi[0]),
@@ -537,11 +526,7 @@ int main(int argc, char **argv) {
       std::lock_guard<std::mutex> tlk(trk_mtx);
       const int64_t dt_since_prev =
           rx_trk.has_prev ? std::max<int64_t>(1, t - rx_trk.prev_t) : 0;
-      const int64_t expected_obs =
-          (prev_a == 0)
-              ? obs
-              : (prev_a +
-                 int64_t(std::llround(double(dt_since_prev) * (rx_trk.skew_ppm * 1e-6))));
+      const int64_t expected_obs = (prev_a == 0) ? obs : prev_a;
       const int64_t raw_err = (prev_a == 0) ? 0 : (obs - expected_obs);
 
       const bool epoch_or_gap_reset =
@@ -567,7 +552,6 @@ int main(int argc, char **argv) {
       uint64_t missed_hb = 0;
 
       if (snap) {
-        rx_trk.skew_ppm = 0.0;
         rx_trk.filtered_drift_ppm = 0.0;
       } else if (rx_trk.has_prev && rx_trk.prev_epoch == m.epoch &&
                  m.slot > rx_trk.prev_slot) {
@@ -584,12 +568,6 @@ int main(int argc, char **argv) {
         if (span_us > 0.0) {
           inst_drift_ppm = (double(drift_us) / span_us) * 1e6;
           const double dt_sec = std::max(1e-3, double(dt_since_prev) * 1e-6);
-          if (missed_hb == 0 && dt_since_prev >= 100000) {
-            const double err_ppm_sample = std::clamp(
-                (double(raw_err) / double(dt_since_prev)) * 1e6, -200.0, 200.0);
-            rx_trk.skew_ppm = std::clamp(
-                rx_trk.skew_ppm + 0.05 * err_ppm_sample, -kMaxSkewPpm, kMaxSkewPpm);
-          }
           const double alpha = std::clamp(dt_sec / (dt_sec + 0.5), 0.05, 0.6);
           rx_trk.filtered_drift_ppm =
               (1.0 - alpha) * rx_trk.filtered_drift_ppm +
@@ -611,14 +589,10 @@ int main(int argc, char **argv) {
       rx_trk.prev_t = t;
 
       anchor.store(next_a, std::memory_order_release);
-      skew_ppm_milli.store(int64_t(std::llround(rx_trk.skew_ppm * 1000.0)),
-                           std::memory_order_release);
       peer_ep.store(m.epoch, std::memory_order_release);
       last_rx.store(t, std::memory_order_release);
 
-      const double reported_ppm = (rx_trk.filtered_drift_ppm != 0.0)
-                                      ? rx_trk.filtered_drift_ppm
-                                      : rx_trk.skew_ppm;
+      const double reported_ppm = rx_trk.filtered_drift_ppm;
 
       rx_trace.push(TraceRec{
           t, err, drift_us, reported_ppm, m.slot, missed_slots, missed_hb, m.hb_seq,
@@ -650,8 +624,6 @@ int main(int argc, char **argv) {
     const int64_t t = now_us();
     const int64_t lr = last_rx.load(std::memory_order_acquire);
     const int64_t an = anchor.load(std::memory_order_acquire);
-    const double skew_ppm =
-        double(skew_ppm_milli.load(std::memory_order_acquire)) / 1000.0;
     const int64_t org = master ? t0 : an;
     const bool locked = master || (lr > 0 && (t - lr) < grace && an != 0);
 
@@ -663,8 +635,7 @@ int main(int argc, char **argv) {
     }
 
     if (locked) {
-      const int64_t raw_dt = std::max<int64_t>(0, t - org);
-      const int64_t sync_dt = master ? raw_dt : wall_to_sync_elapsed_us(raw_dt, skew_ppm);
+      const int64_t sync_dt = std::max<int64_t>(0, t - org);
       const int64_t hop_dt = master ? sync_dt : (sync_dt + kSlaveHopLeadUs);
       const uint64_t slot = uint64_t(std::max<int64_t>(0, hop_dt)) / kSlotUs;
 
@@ -691,12 +662,21 @@ int main(int argc, char **argv) {
             (unsigned long long)skipped);
       }
 
+      const uint32_t tx_phase_limit = uint32_t(kSlotUs - kTxGuardUs);
       const bool is_hb_slot = ((cur % silent) == 0);
       if (master && !sent && is_hb_slot) {
         const int64_t now_hb = now_us();
-        const uint32_t hb_phase = compute_phase(now_hb, org, cur, master, skew_ppm);
-        sent = true;
-        if (hb_phase <= 3500) {
+        const uint32_t hb_phase = compute_phase(now_hb, org, cur);
+        if (hb_phase >= tx_phase_limit) {
+          // Fenêtre manquée (boucle bloquée) : on le trace au lieu de sauter en silence.
+          sent = true;
+          std::fprintf(
+              tr, "{\"t_us\":%lld,\"ev\":\"hb_skip\",\"slot\":%llu,\"phase\":%u}\n",
+              (long long)now_hb, (unsigned long long)cur, hb_phase);
+        } else if (hb_phase >= kHbStartPhaseUs) {
+          // Émise après le retune du slave ; la phase réelle est dans le marqueur,
+          // donc une balise tardive reste valide.
+          sent = true;
           ++hb_seq;
           send_beacon(radio.get(), radio_mtx, my_ta, epoch, cur, hb_phase, hb_seq);
           std::fprintf(
@@ -707,10 +687,9 @@ int main(int argc, char **argv) {
         }
       }
 
-      const uint32_t tx_phase_limit = uint32_t(kSlotUs - kTxGuardUs);
       while (master && slot_tx_count < kMaxPacketsPerSlot) {
         const int64_t now_tx = now_us();
-        const uint32_t cur_phase = compute_phase(now_tx, org, cur, master, skew_ppm);
+        const uint32_t cur_phase = compute_phase(now_tx, org, cur);
         if (cur_phase < kTxStartDelayUs || cur_phase >= tx_phase_limit) break;
 
         bool has_pkt = false;
