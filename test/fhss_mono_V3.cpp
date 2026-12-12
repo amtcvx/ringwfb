@@ -12,8 +12,8 @@ Options (variables d'environnement, tracées dans l'événement "cfg" en tête d
 Matrice A/B côté master (slave inchangé) :
   A  FHSS_MASTER_RX=1 ./fhss_mono_V3 master 5 txA.jsonl                       (= V2)
   B  ./fhss_mono_V3 master 5 txB.jsonl                                        (RX off)
-  C  FHSS_MASTER_RX=1 FHSS_RT_PRIO=80 FHSS_CPU=2 ./fhss_mono_V3 master 5 txC.jsonl
-  D  FHSS_RT_PRIO=80 FHSS_CPU=2 ./fhss_mono_V3 master 5 txD.jsonl
+  C  sudo FHSS_MASTER_RX=1 FHSS_RT_PRIO=80 FHSS_CPU=2 ./fhss_mono_V3 master 5 txC.jsonl
+  D  sudo FHSS_RT_PRIO=80 FHSS_CPU=2 ./fhss_mono_V3 master 5 txD.jsonl
 
 ./fhss_mono_V2 master 5 tx.jsonl
 ./fhss_mono_V2 slave 5 rx.jsonl
