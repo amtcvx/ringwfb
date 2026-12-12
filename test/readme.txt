@@ -1,3 +1,36 @@
+Ce qui reste à traiter
+Le retune master s'est dégradé. 20 % des hops dépassent 2,2 ms et 10 % dépassent 4 ms. Résultat :
+la phase médiane de TX est de 6,1 ms ;
+19 % des balises partent après 3,5 ms ;
+242 slots saturent les 8 paquets ;
+il y a 64 écarts TX supérieurs à 2 ms (max 12,5 ms).
+
+Cela ressemble toujours à de la contention USB, sans que je puisse l'affirmer. C'est le prochain levier, bien plus rentable que de jouer sur les délais.
+
+Un outlier de latence USB a décalé l'ancre de 1,4 ms. La balise du slot 380 est arrivée 2,8 ms trop tard, le tracker a avancé l'ancre de la moitié de l'erreur, et il a fallu environ 400 ms pour revenir à la normale. Aucune perte ici, mais la marge est faible. Il suffirait de ne pas bouger l'ancre au premier écart supérieur à 2,5 ms et d'attendre la confirmation du suivant.
+La dérive quasi nulle ne stresse pas le tracker. −0,7 ppm laisse penser que les deux horloges sont très proches, voire de même source. Avec un vrai écart de quartz (±40 ppm), le tracker devrait suffire (environ 3 µs de dérive par balise), mais un run de 5 minutes ou plus sur deux machines distinctes le confirmerait.
+
+Veux-tu un second patch pour le point 1 (désactiver le thread RX côté master, SCHED_FIFO et affinage CPU, avec option pour comparer) et le point 2 (rejet de l'outlier) ? Je peux y ajouter kMaxPacketsPerSlot à 12.
+
+/*****************************************************************************/
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 FHSS sur les 38 canaux 20 MHz 2,4 GHz + 5 GHz, STBC + SGI, Heartbeat et traces de réglages, 
 faire sur tous les cannaux de la bande avant de changer de bande
 openipc libdevourer.a jaguar1 0b05:17d2
