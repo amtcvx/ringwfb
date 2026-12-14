@@ -58,15 +58,15 @@ sudo cp rockchip-iqfiles/rockchip-iqfiles-rk356x/imx219_rpi-camera-v2_default.js
 sudo tee /etc/systemd/system/rkaiq_3A.service > /dev/null << 'EOF'
 [Unit]
 Description=Enable Rockchip camera engine rkaiq
-After=local-fs.target systemd-udevd.service systemd-udev-settle.service
+After=systemd-udev-settle.service
 Wants=systemd-udev-settle.service
-Requires=local-fs.target
 
 [Service]
 Type=simple
+ExecStartPre=/bin/sleep 5
 ExecStart=/usr/bin/rkaiq_3A_server
 Restart=on-failure
-RestartSec=2
+RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
