@@ -156,3 +156,23 @@ gst-launch-1.0 v4l2src device=/dev/video0 io-mode=dmabuf ! video/x-raw,format=I4
 #net.ipv6.conf.all.disable_ipv6 = 1
 #net.ipv6.conf.default.disable_ipv6 = 1
 #net.ipv6.conf.lo.disable_ipv6 = 1
+
+-------------------------------------------------------------------------------
+-------------------------------------------------------------------------------
+
+STEP 6
+------
+lsblk                     # find SD vs eMMC (eMMC has mmcblkXboot0/boot1)
+sudo dd if=/dev/mmcblk1 of=/dev/mmcblk0 bs=4M status=progress conv=fsync
+sync && sudo poweroff     # adjust names to lsblk output
+
+If the eMMC is bigger than the card, grow the root partition to fill it:
+sudo growpart /dev/mmcblk0 3 && sudo resize2fs /dev/mmcblk0p3   # check part number with lsblk
+
+sudo rm /etc/machine-id && sudo systemd-machine-id-setup
+sudo rm /etc/ssh/ssh_host_* && sudo dpkg-reconfigure openssh-server
+sudo hostnamectl set-hostname drone2      # and update /etc/hosts
+
+For FPV, edit /etc/fpv/air.conf so this drone has its own link (--link 1 and the right seed). 
+If you skip that, both drones will transmit on the same link. 
+The Wi-Fi MAC addresses come from each board's own chip, so those are already different.
