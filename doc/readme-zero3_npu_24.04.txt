@@ -124,7 +124,7 @@ gunzip -c Radxa-Zero-3-NPU-Ubuntu24_step4.img.gz | sudo dd of=/dev/sdX bs=4M sta
 STEP 5
 ------
 /etc/default/u-boot
-U_BOOT_FDT_OVERLAYS="rk3568-npu-enable.dtbo radxa-zero3-rpi-camera-v2.dtbo rk3588-uart4-m0.dtbo radxa-zero3-disabled-wireless.dtbo"
+U_BOOT_FDT_OVERLAYS="rk3568-npu-enable.dtbo radxa-zero3-rpi-camera-v2.dtbo rk3568-uart4-m1.dtbo radxa-zero3-disabled-wireless.dtbo"
 sudo u-boot-update
 sudo reboot
 
