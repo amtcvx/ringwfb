@@ -162,12 +162,18 @@ gst-launch-1.0 v4l2src device=/dev/video0 io-mode=dmabuf ! video/x-raw,format=I4
 
 STEP 6
 ------
-lsblk                     # find SD vs eMMC (eMMC has mmcblkXboot0/boot1)
-sudo dd if=/dev/mmcblk1 of=/dev/mmcblk0 bs=4M status=progress conv=fsync
-sync && sudo poweroff     # adjust names to lsblk output
+press maskroom and poweron to mask the emmc
 
-If the eMMC is bigger than the card, grow the root partition to fill it:
-sudo growpart /dev/mmcblk0 3 && sudo resize2fs /dev/mmcblk0p3   # check part number with lsblk
+START=$(sudo sgdisk -i 1 /dev/mmcblk1 | awk '/First sector/{print $3}')
+echo $START
+sudo sgdisk -e -d 1 -n 1:$START:0 -t 1:8300 -A 1:set:2 /dev/mmcblk0
+sudo partprobe /dev/mmcblk0 && lsblk /dev/mmcblk0
+
+UUID=$(sudo blkid -s UUID -o value /dev/mmcblk1p1)
+sudo mkfs.ext4 -F -U $UUID /dev/mmcblk0p1
+sudo mount /dev/mmcblk0p1 /mnt
+sudo rsync -aAXH --info=progress2 --exclude={/dev/*,/proc/*,/sys/*,/run/*,/tmp/*,/mnt/*,/media/*} / /mnt/
+sudo umount /mnt && sudo poweroff
 
 sudo rm /etc/machine-id && sudo systemd-machine-id-setup
 sudo rm /etc/ssh/ssh_host_* && sudo dpkg-reconfigure openssh-server
