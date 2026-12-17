@@ -164,15 +164,14 @@ STEP 6
 ------
 press maskroom and poweron to mask the emmc
 
-START=$(sudo sgdisk -i 1 /dev/mmcblk1 | awk '/First sector/{print $3}')
-echo $START
-sudo sgdisk -e -d 1 -n 1:$START:0 -t 1:8300 -A 1:set:2 /dev/mmcblk0
+sudo sgdisk -Z /dev/mmcblk0
+sudo dd if=/dev/mmcblk1 of=/dev/mmcblk0 bs=1M count=16 conv=fsync
+sudo sgdisk -e -d 1 -n 1:32768:0 -t 1:EF00 -A 1:set:2 /dev/mmcblk0
 sudo partprobe /dev/mmcblk0 && lsblk /dev/mmcblk0
-
 UUID=$(sudo blkid -s UUID -o value /dev/mmcblk1p1)
 sudo mkfs.ext4 -F -U $UUID /dev/mmcblk0p1
 sudo mount /dev/mmcblk0p1 /mnt
-sudo rsync -aAXH --info=progress2 --exclude={/dev/*,/proc/*,/sys/*,/run/*,/tmp/*,/mnt/*,/media/*} / /mnt/
+sudo rsync -aAXHx --info=progress2 --exclude={/dev/*,/proc/*,/sys/*,/run/*,/tmp/*,/mnt/*,/media/*} / /mnt/
 sudo umount /mnt && sudo poweroff
 
 sudo rm /etc/machine-id && sudo systemd-machine-id-setup
